@@ -50,7 +50,7 @@ public:
     StorageReplicatedVectorIndicesMgr(StorageReplicatedMergeTree & data_);
     void startup() override
     {
-        clearVectorNvmeCache(getPreloadVectorIndicesFromZK());
+        // clearVectorNvmeCache(getPreloadVectorIndicesFromZK());
     }
 
     void shutdown() override
