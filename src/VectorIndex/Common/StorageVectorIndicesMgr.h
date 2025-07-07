@@ -32,7 +32,6 @@ public:
     /// remove all vector index cached files in nvme disk
     void startup() override
     {
-        clearVectorNvmeCache();
     }
     void shutdown() override 
     {
@@ -61,7 +60,6 @@ public:
             writeVectorIndexInfoToZookeeper();
 
         builds_blocker.cancelForever();
-        clearCachedVectorIndex(data.getDataPartsVectorForInternalUsage());
     }
 
     bool isReplicaMgr() const override { return true; }
