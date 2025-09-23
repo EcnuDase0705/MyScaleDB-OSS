@@ -1,7 +1,7 @@
 .init-docker: &init-docker
   - docker/builder/tools/docker-info.sh
   - >- 
-    docker login $INTERNAL_DOCKER_HUB_URL
+    docker login $OSS_DOCKER_HUB_URL
     --username "$(echo $INTERNAL_DOCKER_HUB_USER_BASE64 | base64 -d)"
     --password "$(echo $INTERNAL_DOCKER_HUB_PASSWORD_BASE64 | base64 -d)"
 
