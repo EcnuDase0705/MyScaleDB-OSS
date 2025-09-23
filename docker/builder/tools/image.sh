@@ -16,7 +16,7 @@ IMAGE_PLATFORM=${2:-"linux/amd64,linux/arm64"}
 
 source docker/builder/tools/version.sh
 
-IMAGE_TAG=${INTERNAL_DOCKER_HUB_URL}/${INTERNAL_DOCKER_HUB_REPO}/myscaledb:${MYSCALE_VERSION_STRING}
+IMAGE_TAG=${OSS_DOCKER_HUB_URL}/${OSS_DOCKER_HUB_REPO}/myscaledb:${MYSCALE_VERSION_STRING}
 
 cp -rfv artifacts/clickhouse-*.tgz docker/myscaledb/
 
