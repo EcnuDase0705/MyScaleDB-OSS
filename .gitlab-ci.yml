@@ -35,7 +35,7 @@ variables:
 
   # other settings
   PIPELINE_MODE: "TEST"
-  USE_LOCAL_CARGO_REGISTRY: "TRUE"
+  USE_LOCAL_CARGO_REGISTRY: "FALSE"
 
 services:
   - origin-hub-ai-registry.cn-shanghai.cr.aliyuncs.com/component/docker:27.3.1-dind
