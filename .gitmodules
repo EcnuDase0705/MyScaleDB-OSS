@@ -217,7 +217,7 @@
 	url = https://github.com/google/libprotobuf-mutator
 [submodule "contrib/sysroot"]
 	path = contrib/sysroot
-	url = git@gitlab.originhub.tech:database/sysroot.git
+	url = https://github.com/OriginHubAI/sysroot.git
 [submodule "contrib/nlp-data"]
 	path = contrib/nlp-data
 	url = https://github.com/ClickHouse/nlp-data
@@ -253,7 +253,7 @@
 	url = https://github.com/VectorCamp/vectorscan.git
 [submodule "contrib/llvm-project"]
 	path = contrib/llvm-project
-	url = git@gitlab.originhub.tech:database/llvm-project.git
+	url = https://github.com/OriginHubAI/llvm-project.git
 [submodule "contrib/corrosion"]
 	path = contrib/corrosion
 	url = https://github.com/corrosion-rs/corrosion
@@ -377,7 +377,7 @@
 	url = git@gitlab.originhub.tech:database/search-index-oss.git
 [submodule "rust/workspace/tantivy_search"]
 	path = rust/workspace/tantivy_search
-	url = git@gitlab.originhub.tech:database/tantivy-search.git
+	url = https://github.com/OriginHubAI/tantivy-search.git
 [submodule "rust/workspace/sparse_index"]
 	path = rust/workspace/sparse_index
-	url = git@gitlab.originhub.tech:database/sparse-index.git
+	url = https://github.com/OriginHubAI/sparse-index.git
