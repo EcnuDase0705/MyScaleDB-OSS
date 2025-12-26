@@ -61,6 +61,7 @@ default:
     cp -f $CARGO_MIRROR_CONFIG $CARGO_HOME/config.toml;
     else
     echo "USE_LOCAL_CARGO_REGISTRY is FALSE";
+    sed -i "s|replace-with = 'ustc'|replace-with = 'tuna'|g" $CARGO_HOME/config.toml;
     fi;
 
 .init-proxy: &init-proxy
