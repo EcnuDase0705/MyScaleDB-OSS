@@ -50,6 +50,10 @@ static struct InitFiu
     ONCE(smt_commit_merge_change_version_before_op) \
     ONCE(smt_merge_mutate_intention_freeze_in_destructor) \
     ONCE(meta_in_keeper_create_metadata_failure) \
+    ONCE(smt_lightweight_update_sleep_after_block_allocation) \
+    ONCE(smt_merge_task_sleep_in_prepare) \
+    ONCE(rmt_lightweight_update_sleep_after_block_allocation) \
+    ONCE(rmt_merge_task_sleep_in_prepare) \
     REGULAR(cache_warmer_stall) \
     REGULAR(check_table_query_delay_for_part) \
     REGULAR(dummy_failpoint) \

@@ -28,6 +28,12 @@
 namespace DB
 {
 
+namespace ErrorCodes
+{
+    extern const int UNSUPPORTED_METHOD;
+    extern const int ILLEGAL_HYBRID_SEARCH;
+}
+
 UInt8 getHybridSearchScoreType(HybridSearchFuncType search_type)
 {
     switch (search_type)
@@ -39,7 +45,7 @@ UInt8 getHybridSearchScoreType(HybridSearchFuncType search_type)
         case HybridSearchFuncType::SPARSE_SEARCH:
             return SPARSE_SEARCH_SCORE_TYPE;
         default:
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported search type in HybridSearch function");
+            throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "Unsupported search type in HybridSearch function");
     }
 }
 
@@ -48,7 +54,7 @@ inline void replaceLimitAST(ASTPtr & ast, UInt64 replaced_limit)
 {
     const auto * select_query = ast->as<ASTSelectQuery>();
     if (!select_query->limitLength())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "No limit in Distributed HybridSearch AST");
+        throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "No limit in Distributed HybridSearch AST");
 
     /// limit ast may be a CAST function when new analyzer is enabled.
     select_query->limitLength() = std::make_shared<ASTLiteral>(replaced_limit);
@@ -93,12 +99,12 @@ void splitHybridSearchAST(ASTPtr & hybrid_search_ast, HybridSearchInfoPtr & hybr
 
         /// Replace the HybridSearch function with DISTANCE_FUNCTION in the ORDER BY
         if (!select_vector_query->orderBy())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "No ORDER BY in Distributed HybridSearch AST");
+            throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "No ORDER BY in Distributed HybridSearch AST");
         for (auto & child : select_vector_query->orderBy()->children)
         {
             auto * order_by_element = child->as<ASTOrderByElement>();
             if (!order_by_element || order_by_element->children.empty())
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Bad ORDER BY expression AST");
+                throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "Bad ORDER BY expression AST");
 
             auto function = order_by_element->children.at(0)->as<ASTFunction>();
             if (function && isHybridSearchFunc(function->name))
@@ -157,12 +163,12 @@ void splitHybridSearchAST(ASTPtr & hybrid_search_ast, HybridSearchInfoPtr & hybr
 
         /// Replace the HybridSearch function with TEXT_SEARCH_FUNCTION in the ORDER BY
         if (!select_text_query->orderBy())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "No ORDER BY in Distributed HybridSearch AST");
+            throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "No ORDER BY in Distributed HybridSearch AST");
         for (auto & child : select_text_query->orderBy()->children)
         {
             auto * order_by_element = child->as<ASTOrderByElement>();
             if (!order_by_element || order_by_element->children.empty())
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Bad ORDER BY expression AST");
+                throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "Bad ORDER BY expression AST");
 
             auto function = order_by_element->children.at(0)->as<ASTFunction>();
             if (function && isHybridSearchFunc(function->name))
@@ -216,12 +222,12 @@ void splitHybridSearchAST(ASTPtr & hybrid_search_ast, HybridSearchInfoPtr & hybr
 
         /// Replace the HybridSearch function with TEXT_SEARCH_FUNCTION in the ORDER BY
         if (!select_sparse_query->orderBy())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "No ORDER BY in Distributed HybridSearch AST");
+            throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "No ORDER BY in Distributed HybridSearch AST");
         for (auto & child : select_sparse_query->orderBy()->children)
         {
             auto * order_by_element = child->as<ASTOrderByElement>();
             if (!order_by_element || order_by_element->children.empty())
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Bad ORDER BY expression AST");
+                throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "Bad ORDER BY expression AST");
 
             auto function = order_by_element->children.at(0)->as<ASTFunction>();
             if (function && isHybridSearchFunc(function->name))
@@ -252,7 +258,7 @@ void splitHybridSearchAST(ASTPtr & hybrid_search_ast, HybridSearchInfoPtr & hybr
                 makeSparseSearchAST(i, i + 2);
                 break;
             default:
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported search type in HybridSearch function");
+                throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "Unsupported search type in HybridSearch function");
         }
     }
 }

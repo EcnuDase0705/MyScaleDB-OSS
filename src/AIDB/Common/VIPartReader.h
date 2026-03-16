@@ -17,6 +17,7 @@
 
 #include <random>
 #include <Storages/MergeTree/IMergeTreeReader.h>
+#include <Storages/MergeTree/LoadedMergeTreeDataPartInfoForReader.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Common/logger_useful.h>
 #include <Common/Exception.h>
@@ -28,8 +29,11 @@
 
 namespace DB::ErrorCodes
 {
-extern const int NOT_IMPLEMENTED;
-extern const int ABORTED;
+    extern const int NOT_IMPLEMENTED;
+    extern const int ABORTED;
+    extern const int BAD_ARGUMENTS;
+    extern const int ILLEGAL_COLUMN;
+    extern const int INCORRECT_DATA;
 }
 
 namespace AIDB
@@ -59,14 +63,16 @@ public:
     {
         DB::MergeTreeReaderSettings reader_settings;
         DB::StorageSnapshotPtr storage_snapshot_ptr = std::make_shared<DB::StorageSnapshot>(part->storage, metadata_snapshot_);
-        reader = part->getReader(
+        auto part_info = std::make_shared<DB::LoadedMergeTreeDataPartInfoForReader>(part, std::make_shared<DB::AlterConversions>());
+
+        reader = createMergeTreeReader(
+            part_info,
             cols,
             storage_snapshot_ptr,
             DB::MarkRanges{DB::MarkRange(0, total_mask)},
             /*vitual_fields = */ {},
             /* uncompressed_cache = */ nullptr,
             mark_cache_,
-            std::make_shared<DB::AlterConversions>(),
             reader_settings,
             {},
             {});
@@ -117,7 +123,7 @@ public:
         if (chunks.empty())
             return nullptr;
         if (dimension != chunks.back()->dimension())
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Wrong dimension of vector data chunk");
+            throw DB::Exception(DB::ErrorCodes::INCORRECT_DATA, "Wrong dimension of vector data chunk");
 
         size_t total = 0;
         for (auto chunk: chunks)
@@ -145,7 +151,7 @@ public:
         else if constexpr (T == Search::DataType::BinaryVector)
         {
             if (dimension % 8 != 0)
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "BinaryVector dimension must be a multiple of 8");
+                throw DB::Exception(DB::ErrorCodes::INCORRECT_DATA, "BinaryVector dimension must be a multiple of 8");
             size_t fixed_N = dimension / 8;
 
             // Search-index demand `bool*` type to store binary vector data, and each byte stores 8-bit binary data
@@ -207,7 +213,7 @@ protected:
             const DB::ColumnArray *array = DB::checkAndGetColumn<DB::ColumnArray>(one_column.get());
             if (!array)
             {
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Vector column type for FloatVector is not Array in part {}", part->name);
+                throw DB::Exception(DB::ErrorCodes::ILLEGAL_COLUMN, "Vector column type for FloatVector is not Array in part {}", part->name);
             }
             const DB::IColumn &src_data = array->getData();
             const DB::ColumnArray::Offsets &offsets = array->getOffsets();
@@ -227,7 +233,7 @@ protected:
             }
             else
             {
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Vector column inner type in Array is not Float32 or BFloat16 in part {}", part->name);
+                throw DB::Exception(DB::ErrorCodes::ILLEGAL_COLUMN, "Vector column inner type in Array is not Float32 or BFloat16 in part {}", part->name);
             }
 
             total_rows = offsets.size();
@@ -295,7 +301,7 @@ protected:
             {
                 const DB::ColumnFixedString * sparse_fixed_string = checkAndGetColumn<DB::ColumnFixedString>(&(sparse_column->getValuesColumn()));
                 if (!sparse_fixed_string)
-                    throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Vector column type for BinaryVector is not FixString(N) in part {}", part->name);
+                    throw DB::Exception(DB::ErrorCodes::ILLEGAL_COLUMN, "Vector column type for BinaryVector is not FixString(N) in part {}", part->name);
 
                 auto fixed_N = sparse_fixed_string->getN();
                 if (fixed_N * 8 != dimension)
@@ -315,7 +321,7 @@ protected:
                 }
             }
             else
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Vector column type for BinaryVector is not FixString(N) in part {}", part->name);
+                throw DB::Exception(DB::ErrorCodes::UNEXPECTED_DATA_TYPE, "Vector column type for BinaryVector is not FixString(N) in part {}", part->name);
         }
 
         std::shared_ptr<DataChunk> chunk = std::make_shared<DataChunk>(

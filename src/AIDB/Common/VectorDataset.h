@@ -26,6 +26,12 @@ namespace Search
 enum class DataType;
 }
 
+namespace DB::ErrorCodes
+{
+    extern const int UNEXPECTED_DATA_TYPE;
+    extern const int BAD_ARGUMENTS;
+}
+
 namespace AIDB
 {
 enum class VectorSearchMethod
@@ -47,7 +53,7 @@ public:
         if constexpr (T == Search::DataType::BinaryVector)
         {
             if (dimension % 8 != 0)
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "BinaryVector dimension must be a multiple of 8");
+                throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "BinaryVector dimension must be a multiple of 8");
         }
     }
 
@@ -61,11 +67,11 @@ public:
         else if constexpr (T == Search::DataType::BinaryVector)
         {
             if (dimension % 8 != 0)
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "BinaryVector dimension must be a multiple of 8");
+                throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "BinaryVector dimension must be a multiple of 8");
             vec_data.insert(vec_data.end(), data_, data_ + total_vectors_ * dimension / 8);
         }
         else
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Unsupported vector search type for dataset");
+            throw DB::Exception(DB::ErrorCodes::UNEXPECTED_DATA_TYPE, "Unsupported vector search type for dataset");
     }
 
     int64_t getVectorNum()

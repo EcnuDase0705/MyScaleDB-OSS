@@ -23,6 +23,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wold-style-cast"
 #pragma clang diagnostic ignored "-Wshadow-field-in-constructor"
+#pragma clang diagnostic ignored "-Wshadow-field"
 #pragma clang diagnostic ignored "-Wcast-align"
 #pragma clang diagnostic ignored "-Wcast-qual"
 #pragma clang diagnostic ignored "-Wunused-parameter"
@@ -101,7 +102,7 @@ namespace AIDB
             if (metric_type == VIMetric::Hamming)
             {
                 LOG_DEBUG(log, "Metric is Hamming");
-                faiss::hammings_knn_mc(x, y, nx, ny, k, d / 8, reinterpret_cast<int32_t*>(distance), result_id, nullptr);
+                faiss::hammings_knn_mc(x, y, nx, ny, k, d / 8, distance, result_id, nullptr);
             }
             else if (metric_type == VIMetric::Jaccard)
             {

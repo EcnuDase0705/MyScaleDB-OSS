@@ -38,7 +38,7 @@ public:
 
     ReadWithHybridSearch(
         MergeTreeData::DataPartsVector parts_,
-        std::vector<AlterConversionsPtr> alter_conversions_,
+        MergeTreeData::MutationsSnapshotPtr mutations_snapshot,
         Names all_column_names_,
         const MergeTreeData & data_,
         const SelectQueryInfo & query_info_,
@@ -46,7 +46,7 @@ public:
         ContextPtr context_,
         size_t max_block_size_,
         size_t num_streams_,
-        std::shared_ptr<PartitionIdToMaxBlock> max_block_numbers_to_read_,
+        PartitionIdToMaxBlockPtr max_block_numbers_to_read_,
         LoggerPtr log_,
         AnalysisResultPtr analyzed_result_ptr_,
         bool enable_parallel_reading
@@ -55,6 +55,9 @@ public:
     String getName() const override { return "ReadWithHybridSearch"; }
 
     void initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &) override;
+
+    /// Quickly initialize AnalysisResult for no where cases
+    ReadFromMergeTree::AnalysisResult getAnalysisResultForNoWhere();
 
 private:
 

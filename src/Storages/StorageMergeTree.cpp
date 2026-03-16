@@ -33,6 +33,9 @@
 #include <Storages/MergeTree/checkDataPart.h>
 #include <Storages/PartitionCommands.h>
 #include <Storages/buildQueryTreeForShard.h>
+#include <Storages/MergeTree/MergeTreeSinkPatch.h>
+#include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
+#include <Storages/MergeTree/AlterConversions.h>
 #include <fmt/core.h>
 #include <Common/Exception.h>
 #include <Common/MemoryTracker.h>
@@ -45,7 +48,6 @@
 
 namespace DB
 {
-
 
 namespace ErrorCodes
 {
@@ -87,6 +89,18 @@ static MergeTreeTransactionPtr tryGetTransactionForMutation(const MergeTreeMutat
     return {};
 }
 
+static std::vector<MergeTreePartInfo> getPatchPartInfos(const StorageMergeTree & storage)
+{
+    auto patches_vector = storage.getPatchPartsVectorForInternalUsage();
+
+    std::vector<MergeTreePartInfo> patch_infos;
+    patch_infos.reserve(patches_vector.size());
+
+    for (const auto & patch : patches_vector)
+        patch_infos.push_back(patch->info);
+
+    return patch_infos;
+}
 
 StorageMergeTree::StorageMergeTree(
     const StorageID & table_id_,
@@ -275,15 +289,17 @@ void StorageMergeTree::read(
         && local_context->getSettingsRef().parallel_replicas_for_non_replicated_merge_tree
         && (!local_context->getSettingsRef().allow_experimental_analyzer || query_info.current_table_chosen_for_reading_with_parallel_replicas);
 
-    if (auto plan = reader.read(
-            column_names,
-            storage_snapshot,
-            query_info,
-            local_context,
-            max_block_size,
-            num_streams,
-            nullptr,
-            enable_parallel_reading))
+    auto plan = reader.read(
+        column_names,
+        storage_snapshot,
+        query_info,
+        local_context,
+        max_block_size,
+        num_streams,
+        local_context->getPartitionIdToMaxBlock(getStorageID().uuid),
+        enable_parallel_reading);
+
+    if (plan)
         query_plan = std::move(*plan);
 }
 
@@ -541,27 +557,22 @@ Int64 StorageMergeTree::startMutation(const MutationCommands & commands, Context
     }
 
     MergeTreeMutationEntry entry(commands, disk, relative_data_path, insert_increment.get(), current_tid, getContext()->getWriteSettings());
-    Int64 version = increment.get();
+    PlainCommittingBlockHolder block_holder(allocateBlockNumber(CommittingBlock::Op::Mutation), *this);
+
+    Int64 version = block_holder.block.number;
     entry.commit(version);
     String mutation_id = entry.file_name;
     if (txn)
         txn->addMutation(shared_from_this(), mutation_id);
 
-    bool alter_conversions_mutations_updated = updateAlterConversionsMutations(entry.commands, alter_conversions_mutations, /* remove= */ false);
-
     {
         std::lock_guard lock(currently_processing_in_background_mutex);
 
-        bool inserted = current_mutations_by_version.try_emplace(version, std::move(entry)).second;
+        auto [it, inserted] = current_mutations_by_version.try_emplace(version, std::move(entry));
         if (!inserted)
-        {
-            if (alter_conversions_mutations_updated)
-            {
-                --alter_conversions_mutations;
-                chassert(alter_conversions_mutations >= 0);
-            }
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Mutation {} already exists, it's a bug", version);
-        }
+
+        incrementMutationsCounters(mutation_counters, *it->second.commands);
     }
 
     LOG_INFO(log, "Added mutation: {}{}", mutation_id, additional_info);
@@ -596,8 +607,6 @@ void StorageMergeTree::updateMutationEntriesErrors(FutureMergedMutatedPartPtr re
                     entry.latest_fail_reason.clear();
                     if (static_cast<UInt64>(result_part->part_info.mutation) == it->first)
                         mutation_backoff_policy.removePartFromFailed(failed_part->name);
-
-                    updateAlterConversionsMutations(it->second.commands, alter_conversions_mutations, /* remove= */ true);
                 }
             }
             else
@@ -695,6 +704,90 @@ void StorageMergeTree::mutate(const MutationCommands & commands, ContextPtr quer
 
     if (query_context->getSettingsRef().mutations_sync > 0 || query_context->getCurrentTransaction())
         waitForMutation(version, false);
+}
+
+std::unique_ptr<PlainLightweightUpdateLock> StorageMergeTree::getLockForLightweightUpdate(const MutationCommands & commands, const ContextPtr & local_context)
+{
+    auto update_lock = std::make_unique<PlainLightweightUpdateLock>();
+    auto parallel_mode = local_context->getSettingsRef().update_parallel_mode;
+    auto timeout_ms = local_context->getSettingsRef().lock_acquire_timeout.totalMilliseconds();
+
+    if (parallel_mode == UpdateParallelMode::SYNC)
+    {
+        update_lock->sync_lock = std::unique_lock(lightweight_updates_sync.sync_mutex, std::defer_lock);
+        bool res = update_lock->sync_lock.try_lock_for(std::chrono::milliseconds(timeout_ms));
+
+        if (!res)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Failed to get lock in {} ms for lightwegiht update with sync mode", timeout_ms);
+
+        LOG_TRACE(log, "Got lock for lightweight update in sync mode");
+    }
+    else if (parallel_mode == UpdateParallelMode::AUTO)
+    {
+        auto affected_columns = getUpdateAffectedColumns(commands, local_context);
+        lightweight_updates_sync.lockColumns(affected_columns, timeout_ms);
+
+        update_lock->affected_columns = std::move(affected_columns);
+        update_lock->lightweight_updates_sync = &lightweight_updates_sync;
+
+        LOG_TRACE(log, "Got lock for lightweight update in auto mode");
+    }
+
+    return update_lock;
+}
+
+QueryPipeline StorageMergeTree::updateLightweight(const MutationCommands & commands, ContextPtr query_context)
+{
+    assertNotReadonly();
+    auto context_copy = Context::createCopy(query_context);
+
+    PlainLightweightUpdateHolder update_holder;
+    update_holder.update_lock = getLockForLightweightUpdate(commands, context_copy);
+    update_holder.block_holder = std::make_unique<PlainCommittingBlockHolder>(allocateBlockNumber(CommittingBlock::Op::Update), *this);
+
+    auto all_partitions = getAllPartitionIds();
+    auto partition_id_to_max_block = std::make_shared<PartitionIdToMaxBlock>();
+    UInt64 block_number = update_holder.block_holder->block.number;
+
+    size_t timeout_ms = context_copy->getSettingsRef().lock_acquire_timeout.totalMilliseconds();
+    waitForCommittingInsertsAndMutations(block_number, timeout_ms);
+
+    for (const auto & partition_id : all_partitions)
+    {
+        if (!partition_id.starts_with(MergeTreePartInfo::PATCH_PART_PREFIX))
+            partition_id_to_max_block->emplace(partition_id, block_number);
+    }
+
+    context_copy->setPartitionIdToMaxBlock(getStorageID().uuid, std::move(partition_id_to_max_block));
+    /// Updates currently don't work with parallel replicas.
+    context_copy->setSetting("max_parallel_replicas", Field(1));
+
+    auto pipeline = updateLightweightImpl(commands, context_copy);
+    auto patch_metadata = DB::getPatchPartMetadata(pipeline.getHeader(), context_copy);
+    auto sink = std::make_shared<MergeTreeSinkPatch>(*this, std::move(patch_metadata), std::move(update_holder), context_copy);
+
+    chassert(!pipeline.completed());
+    pipeline.complete(std::move(sink));
+    return pipeline;
+}
+
+IMergeSelector::PartsRange StorageMergeTree::getPatchesToApplyOnMerge(std::unique_lock<std::mutex> & lock, const PatchInfosByPartition & patches_by_partition, const IMergeSelector::PartsRange & range)
+{
+    if (range.empty())
+        return {};
+
+    const auto & first_part = range.front().info;
+    if (first_part.isPatch())
+        return {};
+
+    const auto & partition_id = first_part.getPartitionId();
+    auto it = patches_by_partition.find(partition_id);
+
+    if (it == patches_by_partition.end() || it->second.empty())
+        return {};
+
+    Int64 next_version = getNextMutationVersion(first_part.getDataVersion(), lock);
+    return DB::getPatchesToApplyOnMerge(it->second, range, next_version);
 }
 
 bool StorageMergeTree::hasLightweightDeletedMask() const
@@ -797,17 +890,15 @@ std::map<std::string, MutationCommands> StorageMergeTree::getUnfinishedMutationC
 
     std::map<std::string, MutationCommands> result;
 
-    for (const auto & kv : current_mutations_by_version)
+    for (const auto & [mutation_version, entry] : current_mutations_by_version)
     {
-        Int64 mutation_version = kv.first;
-        const MergeTreeMutationEntry & entry = kv.second;
-        const PartVersionWithName needle{mutation_version, ""};
+        const PartVersionWithName needle{static_cast<Int64>(mutation_version), ""};
         auto versions_it = std::lower_bound(
             part_versions_with_names.begin(), part_versions_with_names.end(), needle, comparator);
 
         size_t parts_to_do = versions_it - part_versions_with_names.begin();
         if (parts_to_do > 0)
-            result.emplace(entry.file_name, entry.commands);
+            result.emplace(entry.file_name, *entry.commands);
     }
     return result;
 }
@@ -840,7 +931,7 @@ std::vector<MergeTreeMutationStatus> StorageMergeTree::getMutationsStatus() cons
 
         std::map<String, Int64> block_numbers_map({{"", entry.block_number}});
 
-        for (const MutationCommand & command : entry.commands)
+        for (const MutationCommand & command : *entry.commands)
         {
             WriteBufferFromOwnString buf;
             formatAST(*command.ast, buf, false, true);
@@ -874,23 +965,15 @@ CancellationCode StorageMergeTree::killMutation(const String & mutation_id)
     std::optional<MergeTreeMutationEntry> to_kill;
     {
         std::lock_guard lock(currently_processing_in_background_mutex);
+
         auto it = current_mutations_by_version.find(mutation_version);
         if (it != current_mutations_by_version.end())
         {
-            bool mutation_finished = true;
-            if (std::optional<Int64> min_version = getMinPartDataVersion())
-                mutation_finished = *min_version > static_cast<Int64>(mutation_version);
+            if (!it->second.is_done)
+                decrementMutationsCounters(mutation_counters, *it->second.commands);
 
             to_kill.emplace(std::move(it->second));
-
-            if (!mutation_finished)
-            {
-                const auto commands = it->second.commands;
-                current_mutations_by_version.erase(it);
-                updateAlterConversionsMutations(commands, alter_conversions_mutations, /* remove= */ true);
-            }
-            else
-                current_mutations_by_version.erase(it);
+            current_mutations_by_version.erase(it);
         }
     }
 
@@ -938,6 +1021,8 @@ void StorageMergeTree::loadDeduplicationLog()
 
 void StorageMergeTree::loadMutations()
 {
+    std::lock_guard lock(currently_processing_in_background_mutex);
+
     for (const auto & disk : getDisks())
     {
         for (auto it = disk->iterateDirectory(relative_data_path); it->isValid(); it->next())
@@ -946,7 +1031,7 @@ void StorageMergeTree::loadMutations()
             {
                 MergeTreeMutationEntry entry(disk, relative_data_path, it->name());
                 UInt64 block_number = entry.block_number;
-                LOG_DEBUG(log, "Loading mutation: {} entry, commands size: {}", it->name(), entry.commands.size());
+                LOG_DEBUG(log, "Loading mutation: {} entry, commands size: {}", it->name(), entry.commands->size());
 
                 if (!entry.tid.isPrehistoric() && !entry.csn)
                 {
@@ -965,10 +1050,11 @@ void StorageMergeTree::loadMutations()
                     }
                 }
 
-                auto inserted = current_mutations_by_version.try_emplace(block_number, std::move(entry)).second;
+                auto [entry_it, inserted] = current_mutations_by_version.try_emplace(block_number, std::move(entry));
                 if (!inserted)
                     throw Exception(ErrorCodes::LOGICAL_ERROR, "Mutation {} already exists, it's a bug", block_number);
-                updateAlterConversionsMutations(entry.commands, alter_conversions_mutations, /* remove= */ false);
+
+                incrementMutationsCounters(mutation_counters, *entry_it->second.commands);
             }
             else if (startsWith(it->name(), "tmp_mutation_"))
             {
@@ -1004,7 +1090,12 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMerge(
     CurrentlyMergingPartsTaggerPtr merging_tagger;
     MergeList::EntryPtr merge_entry;
 
-    auto can_merge = [this, &lock, &metadata_snapshot](const DataPartPtr & left, const DataPartPtr & right, const MergeTreeTransaction * tx, PreformattedMessage & disable_reason) -> bool
+    /// LWU reference from MergeTreeMergePredicate
+    std::optional<Int64> min_update_block = getMinUpdateBlockNumber(getCommittingBlocks());
+    auto patches_vector = getPatchPartInfos(*this);
+    PatchInfosByPartition patches_by_partition = getPatchPartsByPartition(patches_vector, min_update_block.value_or(std::numeric_limits<Int64>::max()));
+
+    auto can_merge = [this, &lock, &metadata_snapshot, &min_update_block](const DataPartPtr & left, const DataPartPtr & right, const MergeTreeTransaction * tx, PreformattedMessage & disable_reason) -> bool
     {
         if (tx)
         {
@@ -1035,8 +1126,16 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMerge(
                 disable_reason = PreformattedMessage::create("Some part currently in a merging or mutating process");
                 return false;
             }
-            else
-                return true;
+
+            if (min_update_block && right->info.getDataVersion() >= *min_update_block)
+            {
+                disable_reason = PreformattedMessage::create(
+                    "Part {} has data version {}, but patch part with lower version {} is still being processed",
+                    right->name, right->info.getDataVersion(), *min_update_block);
+                return false;
+            }
+
+            return true;
         }
 
         if (currently_merging_mutating_parts.contains(left) || currently_merging_mutating_parts.contains(right))
@@ -1045,9 +1144,15 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMerge(
             return false;
         }
 
-        if (getCurrentMutationVersion(left, lock) != getCurrentMutationVersion(right, lock))
+        if (min_update_block && (left->info.getDataVersion() >= *min_update_block || right->info.getDataVersion() >= *min_update_block))
         {
-            disable_reason = PreformattedMessage::create("Some parts have different mutation version");
+            disable_reason = PreformattedMessage::create("Patch part with lower version {} is still being processed", *min_update_block);
+            return false;
+        }
+
+        if (getCurrentMutationVersion(left->info.getDataVersion(), lock) != getCurrentMutationVersion(right->info.getDataVersion(), lock))
+        {
+            disable_reason = PreformattedMessage::create("Parts {} and {} have different mutation version", left->name, right->name);
             return false;
         }
 
@@ -1165,6 +1270,15 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMerge(
     /// Account TTL merge here to avoid exceeding the max_number_of_merges_with_ttl_in_pool limit
     if (isTTLMergeType(future_part->merge_type))
         getContext()->getMergeList().bookMergeWithTTL();
+
+    /// Add patch parts to future part
+    bool apply_patch_parts = data_settings->apply_patches_on_merge;
+    if (apply_patch_parts)
+    {
+        auto range_patches = getPatchesToApplyOnMerge(lock, patches_by_partition, future_part->merge_selector_parts_range);
+        auto patch_parts = merger_mutator.findPartsInMemory(*this, range_patches, {MergeTreeDataPartState::Active});
+        future_part->assign(std::move(future_part->parts), std::move(*patch_parts));
+    }
 
     merging_tagger = std::make_unique<CurrentlyMergingPartsTagger>(future_part, MergeTreeDataMergerMutator::estimateNeededDiskSpace(future_part->parts, true), *this, metadata_snapshot, false);
     return std::make_shared<MergeMutateSelectedEntry>(future_part, std::move(merging_tagger), std::make_shared<MutationCommands>());
@@ -1305,11 +1419,6 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMutate(
                                 first_mutation_tid, mutations_begin_it->second.file_name, part->name);
         }
 
-        /// Optimized lightweight delete command
-        bool first_is_lightweight_delete = false;
-        if (!mutations_begin_it->second.commands.empty())
-            first_is_lightweight_delete = mutations_begin_it->second.commands[0].type == MutationCommand::Type::LIGHTWEIGHT_DELETE;
-
         auto commands = std::make_shared<MutationCommands>();
         size_t current_ast_elements = 0;
         auto last_mutation_to_apply = mutations_end_it;
@@ -1319,17 +1428,9 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMutate(
             if (first_mutation_tid != it->second.tid)
                 break;
 
-            /// Do not squash lightweight delete with other mutations
-            if (!it->second.commands.empty())
-            {
-                if ((first_is_lightweight_delete && it->second.commands[0].type != MutationCommand::Type::LIGHTWEIGHT_DELETE)
-                    || (!first_is_lightweight_delete && it->second.commands[0].type == MutationCommand::Type::LIGHTWEIGHT_DELETE))
-                    break;
-            }
-
             size_t commands_size = 0;
             MutationCommands commands_for_size_validation;
-            for (const auto & command : it->second.commands)
+            for (const auto & command : *it->second.commands)
             {
                 if (command.type != MutationCommand::Type::DROP_COLUMN
                     && command.type != MutationCommand::Type::DROP_INDEX
@@ -1373,11 +1474,11 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMutate(
 
             const auto & single_mutation_commands = it->second.commands;
 
-            if (single_mutation_commands.containBarrierCommand())
+            if (single_mutation_commands->containBarrierCommand())
             {
                 if (commands->empty())
                 {
-                    commands->insert(commands->end(), single_mutation_commands.begin(), single_mutation_commands.end());
+                    commands->insert(commands->end(), single_mutation_commands->begin(), single_mutation_commands->end());
                     last_mutation_to_apply = it;
                 }
                 break;
@@ -1385,7 +1486,7 @@ MergeMutateSelectedEntryPtr StorageMergeTree::selectPartsToMutate(
             else
             {
                 current_ast_elements += commands_size;
-                commands->insert(commands->end(), single_mutation_commands.begin(), single_mutation_commands.end());
+                commands->insert(commands->end(), single_mutation_commands->begin(), single_mutation_commands->end());
                 last_mutation_to_apply = it;
             }
 
@@ -1555,6 +1656,7 @@ bool StorageMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assign
                 cleared_count += clearOldPartsFromFilesystem();
                 cleared_count += clearOldMutations();
                 cleared_count += clearEmptyParts();
+                cleared_count += clearUnusedPatchParts();
                 cleared_count += unloadPrimaryKeysOfOutdatedParts();
                 return cleared_count;
                 /// TODO maybe take into account number of cleared objects when calculating backoff
@@ -1565,19 +1667,26 @@ bool StorageMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assign
     return scheduled;
 }
 
+
 VectorIndicesMgr * StorageMergeTree::getVectorIndexManager() const
 {
     return vi_manager.get();
 }
 
-UInt64 StorageMergeTree::getCurrentMutationVersion(
-    const DataPartPtr & part,
-    std::unique_lock<std::mutex> & /*currently_processing_in_background_mutex_lock*/) const
+UInt64 StorageMergeTree::getCurrentMutationVersion(UInt64 data_version, std::unique_lock<std::mutex> & /*currently_processing_in_background_mutex_lock*/) const
 {
-    auto it = current_mutations_by_version.upper_bound(part->info.getDataVersion());
+    auto it = current_mutations_by_version.upper_bound(data_version);
     if (it == current_mutations_by_version.begin())
         return 0;
     --it;
+    return it->first;
+}
+
+UInt64 StorageMergeTree::getNextMutationVersion(UInt64 data_version, std::unique_lock<std::mutex> & /* currently_processing_in_background_mutex_lock */) const
+{
+    auto it = current_mutations_by_version.upper_bound(data_version);
+    if (it == current_mutations_by_version.end())
+        return 0;
     return it->first;
 }
 
@@ -1592,27 +1701,30 @@ size_t StorageMergeTree::clearOldMutations(bool truncate)
     {
         std::lock_guard lock(currently_processing_in_background_mutex);
 
-        if (current_mutations_by_version.size() <= finished_mutations_to_keep)
-            return 0;
-
         auto end_it = current_mutations_by_version.end();
         auto begin_it = current_mutations_by_version.begin();
 
         if (std::optional<Int64> min_version = getMinPartDataVersion())
             end_it = current_mutations_by_version.upper_bound(*min_version);
 
-        size_t done_count = std::distance(begin_it, end_it);
-
-        if (done_count <= finished_mutations_to_keep)
-            return 0;
-
+        size_t done_count = 0;
         for (auto it = begin_it; it != end_it; ++it)
         {
-            if (!it->second.tid.isPrehistoric())
+            auto & entry = it->second;
+
+            if (!entry.tid.isPrehistoric())
             {
-                done_count = std::distance(begin_it, it);
+                end_it = it;
                 break;
             }
+
+            if (!entry.is_done)
+            {
+                entry.is_done = true;
+                decrementMutationsCounters(mutation_counters, *entry.commands);
+            }
+
+            ++done_count;
         }
 
         if (done_count <= finished_mutations_to_keep)
@@ -1684,7 +1796,7 @@ bool StorageMergeTree::optimize(
         std::unordered_set<String> partition_ids;
 
         for (const DataPartPtr & part : data_parts)
-            partition_ids.emplace(part->info.partition_id);
+            partition_ids.emplace(part->info.getPartitionId());
 
         for (const String & partition_id : partition_ids)
         {
@@ -2062,6 +2174,7 @@ void StorageMergeTree::dropPartition(const ASTPtr & partition, bool detach, Cont
         /// It's important to create it outside of lock scope because
         /// otherwise it can lock parts in destructor and deadlock is possible.
         auto txn = query_context->getCurrentTransaction();
+
         if (txn)
         {
             DataPartsVector parts_to_remove;
@@ -2085,14 +2198,15 @@ void StorageMergeTree::dropPartition(const ASTPtr & partition, bool detach, Cont
             auto operation_data_parts_lock = lockOperationsWithParts();
 
             DataPartsVector parts;
+
+            if (partition_ast && partition_ast->all)
             {
-                if (partition_ast && partition_ast->all)
-                    parts = getVisibleDataPartsVector(query_context);
-                else
-                {
-                    String partition_id = getPartitionIDFromQuery(partition, query_context);
-                    parts = getVisibleDataPartsVectorInPartition(query_context, partition_id);
-                }
+                parts = getVisibleDataPartsVector(query_context);
+            }
+            else
+            {
+                String partition_id = getPartitionIDFromQuery(partition, query_context);
+                parts = getVisibleDataPartsVectorInPartition(query_context, partition_id);
             }
 
             if (detach)
@@ -2183,7 +2297,7 @@ PartitionCommandsResultInfo StorageMergeTree::attachPartition(
         MergeTreeData::Transaction transaction(*this, local_context->getCurrentTransaction().get());
         {
             auto lock = lockParts();
-            fillNewPartNameAndResetLevel(loaded_parts[i], lock);
+            auto block_holder = fillNewPartNameAndResetLevel(loaded_parts[i], lock);
             renameTempPartAndAdd(loaded_parts[i], transaction, lock);
             transaction.commit(&lock);
         }
@@ -2192,7 +2306,7 @@ PartitionCommandsResultInfo StorageMergeTree::attachPartition(
 
         results.push_back(PartitionCommandResultInfo{
             .command_type = "ATTACH_PART",
-            .partition_id = loaded_parts[i]->info.partition_id,
+            .partition_id = loaded_parts[i]->info.getPartitionId(),
             .part_name = loaded_parts[i]->name,
             .old_part_name = old_name,
         });
@@ -2278,9 +2392,9 @@ void StorageMergeTree::replacePartitionFrom(const StoragePtr & source_table, con
     MergeTreePartInfo drop_range;
     if (replace)
     {
-        drop_range.partition_id = partition_id;
+        drop_range.setPartitionId(partition_id);
         drop_range.min_block = 0;
-        drop_range.max_block = increment.get(); // there will be a "hole" in block numbers
+        drop_range.max_block = allocateBlockNumber(CommittingBlock::Op::NewPart).number; // there will be a "hole" in block numbers
         drop_range.level = std::numeric_limits<decltype(drop_range.level)>::max();
     }
 
@@ -2293,13 +2407,14 @@ void StorageMergeTree::replacePartitionFrom(const StoragePtr & source_table, con
             Transaction transaction(*this, local_context->getCurrentTransaction().get());
 
             auto data_parts_lock = lockParts();
+            std::vector<std::unique_ptr<PlainCommittingBlockHolder>> block_holders;
 
             /** It is important that obtaining new block number and adding that block to parts set is done atomically.
               * Otherwise there is race condition - merge of blocks could happen in interval that doesn't yet contain new part.
               */
             for (auto part : dst_parts)
             {
-                fillNewPartName(part, data_parts_lock);
+                block_holders.emplace_back(fillNewPartName(part, data_parts_lock));
                 renameTempPartAndReplaceUnlocked(part, transaction, data_parts_lock);
             }
             /// Populate transaction
@@ -2400,10 +2515,11 @@ void StorageMergeTree::movePartitionToTable(const StoragePtr & dest_table, const
 
             auto src_data_parts_lock = lockParts();
             auto dest_data_parts_lock = dest_table_storage->lockParts();
+            std::vector<std::unique_ptr<PlainCommittingBlockHolder>> block_holders;
 
             for (auto & part : dst_parts)
             {
-                dest_table_storage->fillNewPartName(part, dest_data_parts_lock);
+                block_holders.push_back(dest_table_storage->fillNewPartName(part, dest_data_parts_lock));
                 dest_table_storage->renameTempPartAndReplaceUnlocked(part, transaction, dest_data_parts_lock);
             }
 
@@ -2568,39 +2684,85 @@ void StorageMergeTree::attachRestoredParts(MutableDataPartsVector && parts)
         MergeTreeData::Transaction transaction(*this, NO_TRANSACTION_RAW);
         {
             auto lock = lockParts();
-            fillNewPartName(part, lock);
+            auto block_holder = fillNewPartName(part, lock);
             renameTempPartAndAdd(part, transaction, lock);
             transaction.commit(&lock);
         }
     }
 }
 
-
-MutationCommands StorageMergeTree::getAlterMutationCommandsForPart(const DataPartPtr & part) const
+StorageMergeTree::MutationsSnapshot::MutationsSnapshot(Params params_, MutationCounters counters_, MutationsByVersion mutations_snapshot, DataPartsVector patches_)
+    : MutationsSnapshotBase(std::move(params_), std::move(counters_), std::move(patches_))
+    , mutations_by_version(std::move(mutations_snapshot))
 {
-    /// NOTE: there is no need to check part metadata_version, since
-    /// ALTER_METADATA cannot be done asynchronously, like in
-    /// ReplicatedMergeTree.
-    chassert(alter_conversions_mutations >= 0);
-    if (alter_conversions_mutations == 0)
-        return {};
+}
 
-    std::lock_guard lock(currently_processing_in_background_mutex);
-
-    UInt64 part_data_version = part->info.getDataVersion();
+MutationCommands StorageMergeTree::MutationsSnapshot::getOnFlyMutationCommandsForPart(const DataPartPtr & part) const
+{
     MutationCommands result;
+    UInt64 part_data_version = part->info.getDataVersion();
 
-    for (const auto & [mutation_version, entry] : current_mutations_by_version | std::views::reverse)
+    for (const auto & [mutation_version, commands] : mutations_by_version | std::views::reverse)
     {
         if (mutation_version <= part_data_version)
             break;
 
-        for (const auto & command : entry.commands | std::views::reverse)
-            if (AlterConversions::supportsMutationCommandType(command.type))
-                result.emplace_back(command);
+        addSupportedCommands(*commands, mutation_version, result);
     }
 
+    std::reverse(result.begin(), result.end());
     return result;
+}
+
+NameSet StorageMergeTree::MutationsSnapshot::getAllUpdatedColumns() const
+{
+    NameSet res = getColumnsUpdatedInPatches();
+    if (!hasDataMutations())
+        return res;
+
+    for (const auto & [version, commands] : mutations_by_version)
+    {
+        auto names = commands->getAllUpdatedColumns();
+        std::move(names.begin(), names.end(), std::inserter(res, res.end()));
+    }
+    return res;
+}
+
+MergeTreeData::MutationsSnapshotPtr StorageMergeTree::getMutationsSnapshot(const IMutationsSnapshot::Params & params) const
+{
+    DataPartsVector patch_parts;
+    MutationCounters mutations_snapshot_counters;
+    MutationsSnapshot::MutationsByVersion mutations_snapshot;
+
+    if (params.need_patch_parts)
+        patch_parts = getPatchPartsVectorForInternalUsage();
+
+    std::lock_guard lock(currently_processing_in_background_mutex);
+    if (!params.need_data_mutations && !params.need_alter_mutations && mutation_counters.num_metadata <= 0)
+        return std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(patch_parts));
+
+    UInt64 max_mutation_version = std::numeric_limits<UInt64>::max();
+    if (params.max_mutation_versions && !params.max_mutation_versions->empty())
+        max_mutation_version = params.max_mutation_versions->begin()->second;
+
+    for (const auto & [version, entry] : current_mutations_by_version)
+    {
+        /// Copy a pointer to all commands to avoid extracting and copying them.
+        /// Required commands will be copied later only for specific parts.
+        if (version <= max_mutation_version && MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(params, *entry.commands))
+        {
+            mutations_snapshot.emplace(version, entry.commands);
+            incrementMutationsCounters(mutations_snapshot_counters, *entry.commands);
+        }
+    }
+
+    return std::make_shared<MutationsSnapshot>(params, std::move(mutations_snapshot_counters), std::move(mutations_snapshot), std::move(patch_parts));
+}
+
+MutationCounters StorageMergeTree::getMutationCounters() const
+{
+    std::lock_guard lock(currently_processing_in_background_mutex);
+    return mutation_counters;
 }
 
 void StorageMergeTree::startBackgroundMovesIfNeeded()
@@ -2649,19 +2811,75 @@ void StorageMergeTree::assertNotReadonly() const
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is in readonly mode due to static storage");
 }
 
-void StorageMergeTree::fillNewPartName(MutableDataPartPtr & part, DataPartsLock &)
+std::unique_ptr<PlainCommittingBlockHolder> StorageMergeTree::fillNewPartName(MutableDataPartPtr & part, DataPartsLock &)
 {
-    part->info.min_block = part->info.max_block = increment.get();
-    part->info.mutation = 0;
+    auto block = allocateBlockNumber(CommittingBlock::Op::NewPart);
+
+    part->info.min_block = block.number;
+    part->info.max_block = block.number;
     part->setName(part->getNewName(part->info));
+
+    return std::make_unique<PlainCommittingBlockHolder>(std::move(block), *this);
 }
 
-void StorageMergeTree::fillNewPartNameAndResetLevel(MutableDataPartPtr & part, DataPartsLock &)
+std::unique_ptr<PlainCommittingBlockHolder> StorageMergeTree::fillNewPartNameAndResetLevel(MutableDataPartPtr & part, DataPartsLock &)
 {
-    part->info.min_block = part->info.max_block = increment.get();
+    auto block = allocateBlockNumber(CommittingBlock::Op::NewPart);
+
+    part->info.min_block = block.number;
+    part->info.max_block = block.number;
     part->info.mutation = 0;
     part->info.level = 0;
     part->setName(part->getNewName(part->info));
+
+    return std::make_unique<PlainCommittingBlockHolder>(std::move(block), *this);
+}
+
+void StorageMergeTree::removeCommittingBlock(CommittingBlock block)
+{
+    std::lock_guard lock(committing_blocks_mutex);
+    committing_blocks.erase(block);
+    committing_blocks_cv.notify_one();
+}
+
+CommittingBlock StorageMergeTree::allocateBlockNumber(CommittingBlock::Op op)
+{
+    std::lock_guard lock(committing_blocks_mutex);
+
+    auto block = CommittingBlock(op, increment.get());
+    committing_blocks.insert(block);
+
+    LOG_DEBUG(log, "Allocated block number {}", block.number);
+    return block;
+}
+
+void StorageMergeTree::waitForCommittingInsertsAndMutations(Int64 max_block_number, size_t timeout_ms) const
+{
+    auto all_committed = [&]
+    {
+        for (const auto & block : committing_blocks)
+        {
+            if (block.number >= max_block_number)
+                break;
+
+            if (block.op != CommittingBlock::Op::Update)
+                return false;
+        }
+
+        return true;
+    };
+
+    std::unique_lock lock(committing_blocks_mutex);
+    bool res = committing_blocks_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), all_committed);
+
+    if (!res)
+        throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Failed to wait ({} ms) for inserts and mutations to commit up to block number {}", timeout_ms, max_block_number);
+}
+
+CommittingBlocksSet StorageMergeTree::getCommittingBlocks() const
+{
+    std::lock_guard lock(committing_blocks_mutex);
+    return committing_blocks;
 }
 
 }

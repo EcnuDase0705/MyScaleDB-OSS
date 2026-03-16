@@ -97,6 +97,7 @@ namespace ErrorCodes
     extern const int UNKNOWN_IDENTIFIER;
     extern const int UNEXPECTED_EXPRESSION;
     extern const int BAD_ARGUMENTS;
+    extern const int ILLEGAL_HYBRID_SEARCH;
 }
 
 namespace
@@ -1954,7 +1955,7 @@ TreeRewriterResultPtr TreeRewriter::analyzeSelect(
         select_query->select()->children.push_back(score_type_identifier);
 
         if (!select_query->orderBy())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Hybrid search requires ORDER BY clause.");
+            throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "Hybrid search requires ORDER BY clause.");
 
         auto shard_num_element = std::make_shared<ASTOrderByElement>();
         shard_num_element->direction = 1;

@@ -28,7 +28,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
-    extern const int LOGICAL_ERROR;
+    extern const int VECTOR_INDEX_INTERNAL_ERROR;
 }
 }
 
@@ -49,7 +49,7 @@ public:
     {
         std::lock_guard lock(mutex);
         if (!temp_vi_cache_files.insert(path).second)
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "VICachePath {} is already locked", path);
+            throw DB::Exception(DB::ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "VICachePath {} is already locked", path);
         return [this, path]
         {
             removeCachePath(path);
@@ -61,7 +61,7 @@ private:
     {
         std::lock_guard lock(mutex);
         if (!temp_vi_cache_files.erase(path))
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "VICachePath {} does not exist", path);
+            throw DB::Exception(DB::ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "VICachePath {} does not exist", path);
     }
 
     std::mutex mutex;

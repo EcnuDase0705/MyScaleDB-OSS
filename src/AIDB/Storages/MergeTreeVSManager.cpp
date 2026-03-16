@@ -58,6 +58,12 @@ namespace ErrorCodes
     extern const int QUERY_WAS_CANCELLED;
     extern const int ILLEGAL_COLUMN;
     extern const int INVALID_VECTOR_INDEX;
+    extern const int BAD_ARGUMENTS;
+    extern const int UNEXPECTED_DATA_TYPE;
+    extern const int UNSUPPORTED_METHOD;
+    extern const int UNSUPPORTED_METRIC;
+    extern const int ILLEGAL_VECTOR_SCAN;
+    extern const int VECTOR_INDEX_CACHE_LOAD_ERROR;
 }
 
 template <typename FloatType>
@@ -68,9 +74,9 @@ std::vector<float> getQueryVector(const IColumn * query_vector_column, size_t di
     if (!query_data_concrete)
     {
         if (is_batch)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Float32 or Float64 inside Array(Array()) in batch distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Float32 or Float64 inside Array(Array()) in batch distance function");
         else
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Float32 or Float64 inside Array() in distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Float32 or Float64 inside Array() in distance function");
     }
 
     const auto & query_vec = query_data_concrete->getData();
@@ -80,7 +86,7 @@ std::vector<float> getQueryVector(const IColumn * query_vector_column, size_t di
     /// in batch distance case, dim_of_query = dim * offsets. dim in query is already checked in getFloatQueryVectorInBatch().
     if (!is_batch && (dim_of_query != dim))
         throw Exception(
-            ErrorCodes::LOGICAL_ERROR,
+            ErrorCodes::BAD_ARGUMENTS,
             "Dimension is not equal: query: {} vs search column: {}",
             std::to_string(dim_of_query),
             std::to_string(dim));
@@ -101,14 +107,14 @@ std::vector<float> getFloatQueryVectorInBatch(const IColumn * query_vectors_colu
     const ColumnArray * query_vectors_col = checkAndGetColumn<ColumnArray>(query_vectors_column);
 
     if (!query_vectors_col)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Array(Array()) in batch distance function");
+        throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Array(Array()) in batch distance function");
 
     const IColumn & query_vectors = query_vectors_col->getData();
     auto & offsets = query_vectors_col->getOffsets();
 
 
     if (offsets.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Number of offsets.size() exceeds the limit of int data type");
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Number of offsets.size() exceeds the limit of int data type");
     query_vector_num = static_cast<int>(offsets.size());
 
     for (size_t row = 0; row < offsets.size(); ++row)
@@ -118,7 +124,7 @@ std::vector<float> getFloatQueryVectorInBatch(const IColumn * query_vectors_colu
         size_t vec_size = vec_end_offset - vec_start_offset;
         if (vec_size != dim)
             throw Exception(
-                ErrorCodes::LOGICAL_ERROR,
+                ErrorCodes::BAD_ARGUMENTS,
                 "Having query vector with wrong dimension: {} vs search column dimension: {}",
                 std::to_string(vec_size),
                 std::to_string(dim));
@@ -130,7 +136,7 @@ std::vector<float> getFloatQueryVectorInBatch(const IColumn * query_vectors_colu
     else if (checkColumn<ColumnFloat64>(&query_vectors))
         query_new_data = getQueryVector<Float64>(&query_vectors, dim, true);
     else
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Float64 or Float32 inside Array(Array()) in batch distance function");
+        throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Float64 or Float32 inside Array(Array()) in batch distance function");
 
     return query_new_data;
 }
@@ -142,7 +148,7 @@ AIDB::Float32VectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_
     auto dim = desc.search_column_dim;
 
     if (!query_column)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type");
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong query column type");
 
     ColumnPtr holder = query_column->convertToFullColumnIfConst();
     const ColumnArray * query_col = checkAndGetColumn<ColumnArray>(holder.get());
@@ -150,7 +156,7 @@ AIDB::Float32VectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_
     if (is_batch)
     {
         if (!query_col)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Array in batch distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Array in batch distance function");
 
         const IColumn & query_data = query_col->getData();
 
@@ -165,7 +171,7 @@ AIDB::Float32VectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_
     else
     {
         if (!query_col)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Array in distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Array in distance function");
 
         const IColumn & query_data = query_col->getData();
 
@@ -175,7 +181,7 @@ AIDB::Float32VectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_
         else if (checkColumn<ColumnFloat64>(&query_data))
             query_new_data = getQueryVector<Float64>(&query_data, dim, false);
         else
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Float32 or Float64 inside Array() in distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Float32 or Float64 inside Array() in distance function");
 
         return std::make_shared<AIDB::VectorDataset<Search::DataType::FloatVector>>(
             1,
@@ -189,11 +195,11 @@ AIDB::BinaryVectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_b
 {
     auto & query_column = desc.query_column;
     if (!query_column)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type");
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong query column type");
 
     auto dim = desc.search_column_dim;
     if (dim % 8 != 0)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Dimension of Binary vector must be a multiple of 8");
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Dimension of Binary vector must be a multiple of 8");
 
     ColumnPtr holder = query_column->convertToFullColumnIfConst();
 
@@ -201,11 +207,11 @@ AIDB::BinaryVectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_b
     {
         const ColumnArray * query_col = checkAndGetColumn<ColumnArray>(holder.get());
         if (!query_col)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect Array in batch distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect Array in batch distance function");
 
         const ColumnString * src_data_concrete = checkAndGetColumn<ColumnString>(&(query_col->getData()));
         if (!src_data_concrete)
-            throw Exception(ErrorCodes::ILLEGAL_COLUMN, "Wrong query column type, expect fixed String inside Array() in batch distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect fixed String inside Array() in batch distance function");
 
         auto &offsets = src_data_concrete->getOffsets();
         size_t query_vector_num = offsets.size();
@@ -221,7 +227,7 @@ AIDB::BinaryVectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_b
             size_t str_len = vec_end_offset - vec_start_offset - 1;
             if (str_len * 8 != dim)
             {
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong dimension in batch distance: {}, search column dimension: {}", std::to_string(str_len * 8), std::to_string(dim));
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong dimension in batch distance: {}, search column dimension: {}", std::to_string(str_len * 8), std::to_string(dim));
             }
 
             const char *str = src_data_concrete->getDataAt(i).data;
@@ -238,13 +244,13 @@ AIDB::BinaryVectorDatasetPtr MergeTreeVSManager::generateVectorDataset(bool is_b
         const ColumnString * query_col = checkAndGetColumn<ColumnString>(holder.get());
 
         if (!query_col)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong query column type, expect fixed String in distance function");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Wrong query column type, expect fixed String in distance function");
 
         // every String column ends with terminating zero byte.
         auto bytes_of_query = query_col->getChars().size() - 1;
         if (bytes_of_query * 8 != dim)
             throw Exception(
-                ErrorCodes::LOGICAL_ERROR,
+                ErrorCodes::BAD_ARGUMENTS,
                 "Dimension for Binary vector search is not equal: query: {} vs search column: {}",
                 bytes_of_query * 8,
                 dim);
@@ -364,10 +370,11 @@ VectorScanResultPtr MergeTreeVSManager::vectorScanOnSingleColumn(
             vec_data = generateVectorDataset<Search::DataType::BinaryVector>(is_batch, vector_scan_desc);
             break;
         default:
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "unsupported vector search type for column {}", search_column_name);
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "unsupported vector search type for column {}", search_column_name);
     }
 
-    AIDB::VIParameter search_params = AIDB::convertPocoJsonToMap(vector_scan_desc.vector_parameters);
+    AIDB::VIParameter search_params;
+    search_params.insert(vector_scan_desc.search_parameters.begin(), vector_scan_desc.search_parameters.end());
     if (!search_params.empty())
     {
         LOG_DEBUG(log, "Search parameters: {} for vector column {}", search_params.toString(), search_column_name);
@@ -705,7 +712,6 @@ SearchResultAndRangesInDataParts MergeTreeVSManager::FilterPartsWithManyVSResult
                 }
 
                 RangesInDataPart ranges(part_with_ranges.data_part,
-                        part_with_ranges.alter_conversions,
                         part_with_ranges.part_index_in_query,
                         std::move(mark_ranges_for_part));
                 SearchResultAndRangesInDataPart results_with_ranges(std::move(ranges), can_skip_perform_prefilter, part_index_merged_results_map[part_index]);
@@ -922,7 +928,7 @@ VectorScanResultPtr MergeTreeVSManager::vectorScanWithoutIndex(
     else
     {
         /// wrong column
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "vector column {} doesn't exists in part {}", search_column, part->name);
+        throw Exception(ErrorCodes::ILLEGAL_VECTOR_SCAN, "vector column {} doesn't exists in part {}", search_column, part->name);
     }
 
     /// only consider no prewhere case
@@ -939,21 +945,22 @@ VectorScanResultPtr MergeTreeVSManager::vectorScanWithoutIndex(
     auto label_column = DataTypeUInt32().createColumn();
     auto vector_id_column = DataTypeUInt32().createColumn();
 
-    auto alter_conversions = part->storage.getAlterConversionsForPart(part);
+    auto alter_conversions = part->storage.getAlterConversionsForPart(part, mutations_snapshot, part->storage.getContext());
     MergeTreeReaderSettings reader_settings;
     reader_settings.save_marks_in_cache = true;
 
     StorageSnapshotPtr storage_snapshot_ptr = std::make_shared<StorageSnapshot>(part->storage, metadata);
+    auto part_info = std::make_shared<LoadedMergeTreeDataPartInfoForReader>(part, alter_conversions);
 
     /// create part reader to read vector column
-    auto reader = part->getReader(
+    auto reader = createMergeTreeReader(
+        part_info,
         cols,
         storage_snapshot_ptr,
         MarkRanges{MarkRange(0, part->getMarksCount())},
         /*vitual_fields = */ {},
         /* uncompressed_cache = */ nullptr,
         part->storage.getContext()->getMarkCache().get(),
-        alter_conversions,
         reader_settings,
         /*ValueSizeMap*/ {},
         ReadBufferFromFileBase::ProfileCallback{});
@@ -1547,7 +1554,7 @@ void MergeTreeVSManager::searchWrapper(
                     tmp_per_distance = std::vector<float>((k + delete_id_num) * nq, std::numeric_limits<float>().max());
             }
             else
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported metric type for Float32 vector");
+                throw Exception(ErrorCodes::UNSUPPORTED_METRIC, "Unsupported metric type for Float32 vector");
             break;
         }
         case Search::DataType::BinaryVector:
@@ -1559,11 +1566,11 @@ void MergeTreeVSManager::searchWrapper(
                     tmp_per_distance = std::vector<float>((k + delete_id_num) * nq, std::numeric_limits<float>().max());
             }
             else
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported metric type for Binary vector");
+                throw Exception(ErrorCodes::UNSUPPORTED_METRIC, "Unsupported metric type for Binary vector");
             break;
         }
         default:
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported vector search type");
+            throw Exception(ErrorCodes::UNEXPECTED_DATA_TYPE, "Unsupported vector search type");
     }
 
     std::vector<int64_t> per_id(k * nq, -1);

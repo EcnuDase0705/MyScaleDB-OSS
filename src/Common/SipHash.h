@@ -176,7 +176,9 @@ public:
             update(reinterpret_cast<const char *>(&transformed_x), sizeof(transformed_x)); /// NOLINT
         }
         else
+        {
             update(reinterpret_cast<const char *>(&x), sizeof(x)); /// NOLINT
+        }
     }
 
     ALWAYS_INLINE void update(const std::string & x) { update(x.data(), x.length()); }
@@ -243,6 +245,23 @@ inline CityHash_v1_0_2::uint128 getSipHash128AsPair(SipHash & sip_hash)
 {
     CityHash_v1_0_2::uint128 result;
     sip_hash.get128(result.low64, result.high64);
+    return result;
+}
+
+inline String getSipHash128AsHexString(SipHash & sip_hash)
+{
+    String result;
+
+    const auto hash_data = getSipHash128AsArray(sip_hash);
+    const auto hash_size = hash_data.size();
+    result.resize(hash_size * 2);
+    for (size_t i = 0; i < hash_size; ++i)
+    {
+        if constexpr (std::endian::native == std::endian::big)
+            writeHexByteLowercase(hash_data[hash_size - 1 - i], &result[2 * i]);
+        else
+            writeHexByteLowercase(hash_data[i], &result[2 * i]);
+    }
     return result;
 }
 

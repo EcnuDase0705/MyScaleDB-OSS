@@ -3,6 +3,7 @@
 #include <Interpreters/InterpreterFactory.h>
 
 #include <Access/Common/AccessRightsElement.h>
+#include <Backups/BackupsWorker.h>
 #include <Common/typeid_cast.h>
 #include <Core/Settings.h>
 #include <Core/ServerSettings.h>
@@ -52,6 +53,7 @@ namespace ErrorCodes
     extern const int UNKNOWN_DATABASE;
     extern const int QUERY_IS_PROHIBITED;
     extern const int QUERY_NOT_ALLOWED;
+    extern const int SUPPORT_IS_DISABLED;
 }
 
 
@@ -90,6 +92,7 @@ BlockIO InterpreterAlterQuery::executeToTable(ASTAlterQuery & alter)
     }
 
     BlockIO res;
+    const auto & settings = getContext()->getSettingsRef();
 
     if (!UserDefinedSQLFunctionFactory::instance().empty())
         UserDefinedSQLFunctionVisitor::visit(query_ptr);
@@ -158,7 +161,8 @@ BlockIO InterpreterAlterQuery::executeToTable(ASTAlterQuery & alter)
     checkStorageSupportsTransactionsIfNeeded(table, getContext());
     if (table->isStaticStorage())
         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Table is read-only");
-    auto table_lock = table->lockForShare(getContext()->getCurrentQueryId(), getContext()->getSettingsRef().lock_acquire_timeout);
+
+    auto table_lock = table->lockForShare(getContext()->getCurrentQueryId(), settings.lock_acquire_timeout);
 
     if (modify_query)
     {
@@ -174,6 +178,7 @@ BlockIO InterpreterAlterQuery::executeToTable(ASTAlterQuery & alter)
     AlterCommands alter_commands;
     PartitionCommands partition_commands;
     MutationCommands mutation_commands;
+
     for (const auto & child : alter.command_list->children)
     {
         auto * command_ast = child->as<ASTAlterCommand>();
@@ -208,12 +213,13 @@ BlockIO InterpreterAlterQuery::executeToTable(ASTAlterQuery & alter)
                     "ALTER TABLE ... DELETE is not allowed for table {} with vector index. Please use DELETE FROM instead",
                     table->getStorageID().getNameForLogs());
 
-
-            if (mut_command->type == MutationCommand::UPDATE && metadata_snapshot->hasVectorIndices()){
-                for(auto vectorIndexDescription : metadata_snapshot->getVectorIndices()){
-                    if(mut_command->column_to_update_expression.contains(vectorIndexDescription.column))
+            if (mut_command->type == MutationCommand::UPDATE && metadata_snapshot->hasVectorIndices())
+            {
+                for (auto vectorIndexDescription : metadata_snapshot->getVectorIndices())
+                {
+                    if (mut_command->column_to_update_expression.contains(vectorIndexDescription.column))
                         throw Exception(ErrorCodes::QUERY_NOT_ALLOWED,
-                                        " ALTER UPDATE vector column with index is not allowed, Please use DELETE and INSERT statement instead");
+                            "ALTER UPDATE vector column with index is not allowed. Please use DELETE and INSERT statement instead");
                 }
             }
 
@@ -222,9 +228,10 @@ BlockIO InterpreterAlterQuery::executeToTable(ASTAlterQuery & alter)
         else
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Wrong parameter type in ALTER query");
 
-        if (!getContext()->getSettingsRef().allow_experimental_statistics
-            && (command_ast->type == ASTAlterCommand::ADD_STATISTICS || command_ast->type == ASTAlterCommand::DROP_STATISTICS
-                || command_ast->type == ASTAlterCommand::MATERIALIZE_STATISTICS))
+        if (!settings.allow_experimental_statistics && (
+            command_ast->type == ASTAlterCommand::ADD_STATISTICS ||
+            command_ast->type == ASTAlterCommand::DROP_STATISTICS ||
+            command_ast->type == ASTAlterCommand::MATERIALIZE_STATISTICS))
             throw Exception(ErrorCodes::INCORRECT_QUERY, "Alter table with statistics is now disabled. Turn on allow_experimental_statistics");
     }
 
@@ -243,13 +250,41 @@ BlockIO InterpreterAlterQuery::executeToTable(ASTAlterQuery & alter)
             throw Exception(ErrorCodes::QUERY_IS_PROHIBITED, "Mutations are prohibited");
     }
 
+    if (mutation_commands.hasAnyUpdateCommand())
+    {
+        auto supports_lightweight_update = [&] -> tl::expected<void, PreformattedMessage>
+        {
+            if (!settings.allow_experimental_lightweight_update)
+                return tl::unexpected(PreformattedMessage::create("Lightweight updates are not allowed. Set 'allow_experimental_lightweight_update = 1' to allow them"));
+
+            if (!alter_commands.empty() || !partition_commands.empty() || !mutation_commands.hasOnlyUpdateCommands())
+                return tl::unexpected(PreformattedMessage::create("Query has non UPDATE commands"));
+
+            return table->supportsLightweightUpdate();
+        }();
+
+        auto alter_update_mode = settings.alter_update_mode;
+        if (!supports_lightweight_update && alter_update_mode == AlterUpdateMode::LIGHTWEIGHT_FORCE)
+        {
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "Setting alter_update_mode='{}' but cannot execute query '{}' as a lightweight update. {}",
+                alter_update_mode.toString(), query_ptr->formatForErrorMessage(), supports_lightweight_update.error().text);
+        }
+        else if (supports_lightweight_update && alter_update_mode != AlterUpdateMode::HEAVY)
+        {
+            LOG_DEBUG(getLogger("InterpreterAlterQuery"), "Will execute query '{}' as a lightweight update", query_ptr->formatForErrorMessage());
+            res.pipeline = table->updateLightweight(mutation_commands, getContext());
+            return res;
+        }
+    }
+
     if (!alter_commands.empty())
     {
-        auto alter_lock = table->lockForAlter(getContext()->getSettingsRef().lock_acquire_timeout);
+        auto alter_lock = table->lockForAlter(settings.lock_acquire_timeout);
         StorageInMemoryMetadata metadata = table->getInMemoryMetadata();
         alter_commands.validate(table, getContext());
         alter_commands.prepare(metadata);
-        auto total_rows = table->totalRows(getContext()->getSettingsRef());
+        auto total_rows = table->totalRows(settings);
         if (!total_rows.has_value() || total_rows.value() == 0)
             alter_commands.setTableEmptyFlag(true);
         table->checkAlterIsPossible(alter_commands, getContext());
@@ -266,19 +301,19 @@ BlockIO InterpreterAlterQuery::executeToTable(ASTAlterQuery & alter)
         {
             /// Check it after alter finished, so we can add TTL and materialize TTL in the same ALTER query.
             if (command.type == MutationCommand::MATERIALIZE_TTL && !metadata_snapshot->hasAnyTTL())
-                throw Exception(ErrorCodes::INCORRECT_QUERY, "Cannot MATERIALIZE TTL as there is no TTL set for table {}",
-                    table->getStorageID().getNameForLogs());
-
+                throw Exception(ErrorCodes::INCORRECT_QUERY,
+                    "Cannot MATERIALIZE TTL as there is no TTL set for table {}", table->getStorageID().getNameForLogs());
         }
-        table->checkMutationIsPossible(mutation_commands, getContext()->getSettingsRef());
-        MutationsInterpreter::Settings settings(false);
-        MutationsInterpreter(table, metadata_snapshot, mutation_commands, getContext(), settings).validate();
+
+        table->checkMutationIsPossible(mutation_commands, settings);
+        MutationsInterpreter::Settings mutation_settings(false);
+        MutationsInterpreter(table, metadata_snapshot, mutation_commands, getContext(), mutation_settings).validate();
         table->mutate(mutation_commands, getContext());
     }
 
     if (!partition_commands.empty())
     {
-        table->checkAlterPartitionIsPossible(partition_commands, metadata_snapshot, getContext()->getSettingsRef(), getContext());
+        table->checkAlterPartitionIsPossible(partition_commands, metadata_snapshot, settings, getContext());
         auto partition_commands_pipe = table->alterPartition(metadata_snapshot, partition_commands, getContext());
         if (!partition_commands_pipe.empty())
             res.pipeline = QueryPipeline(std::move(partition_commands_pipe));
@@ -568,22 +603,30 @@ AccessRightsElements InterpreterAlterQuery::getRequiredAccessForCommand(const AS
             required_access.emplace_back(AccessType::ALTER_VIEW_MODIFY_SQL_SECURITY, database, table);
             break;
         }
+        case ASTAlterCommand::APPLY_PATCHES:
+        {
+            required_access.emplace_back(AccessType::ALTER_UPDATE, database, table);
+            break;
+        }
     }
 
     return required_access;
 }
 
-void InterpreterAlterQuery::extendQueryLogElemImpl(QueryLogElement & elem, const ASTPtr & ast, ContextPtr) const
+void InterpreterAlterQuery::extendQueryLogElemImpl(QueryLogElement & elem, const ASTPtr & ast, ContextPtr query_context) const
 {
     const auto & alter = ast->as<const ASTAlterQuery &>();
 
     if (alter.command_list != nullptr && alter.alter_object != ASTAlterQuery::AlterObjectType::DATABASE)
     {
-        // Alter queries already have their target table inserted into `elem`.
-        if (elem.query_tables.size() != 1)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Alter query should have target table recorded already");
+        auto main_database = alter.getDatabase();
+        auto main_table = alter.getTable();
 
-        String prefix = *elem.query_tables.begin() + ".";
+        if (main_database.empty())
+            main_database = query_context->getCurrentDatabase();
+
+        String prefix = backQuoteIfNeed(main_database) + "." + backQuoteIfNeed(main_table) + ".";
+
         for (const auto & child : alter.command_list->children)
         {
             const auto * command = child->as<ASTAlterCommand>();

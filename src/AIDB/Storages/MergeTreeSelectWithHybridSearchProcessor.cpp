@@ -55,6 +55,7 @@ namespace ErrorCodes
 {
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int QUERY_WAS_CANCELLED;
+    extern const int LOGICAL_ERROR;
 }
 
 /// Check if only select primary key column, _part_offset and vector/text/hybrid/sparse search functions.
@@ -89,6 +90,7 @@ MergeTreeSelectWithHybridSearchProcessor::MergeTreeSelectWithHybridSearchProcess
     const MergeTreeData & storage_,
     const StorageSnapshotPtr & storage_snapshot_,
     const RangesInDataPart & part_with_ranges_,
+    const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_,
     VirtualFields shared_virtual_fields_,
     Names required_columns_,
     bool use_uncompressed_cache_,
@@ -115,7 +117,9 @@ MergeTreeSelectWithHybridSearchProcessor::MergeTreeSelectWithHybridSearchProcess
     , part_with_ranges(part_with_ranges_)
     , data_part{part_with_ranges.data_part}
     , all_mark_ranges(part_with_ranges.ranges)
+    , mutations_snapshot(mutations_snapshot_)
     , total_rows(data_part->index_granularity.getRowsCountInRanges(all_mark_ranges))
+    , ranges_in_patch_parts(context_->getSettingsRef().merge_tree_min_read_task_size)
     , base_search_manager(base_search_manager_)
     , context(context_)
     , max_streams_for_prewhere(max_streams)
@@ -123,21 +127,6 @@ MergeTreeSelectWithHybridSearchProcessor::MergeTreeSelectWithHybridSearchProcess
 {
     auto header = storage_snapshot_->getSampleBlockForColumns(required_columns);
     result_header = SourceStepWithFilter::applyPrewhereActions(std::move(header), prewhere_info);
-
-    if (reader_settings.apply_deleted_mask)
-    {
-        PrewhereExprStep step
-        {
-            .type = PrewhereExprStep::Filter,
-            .actions = nullptr,
-            .filter_column_name = RowExistsColumn::name,
-            .remove_filter_column = true,
-            .need_filter = true,
-            .perform_alter_conversions = true,
-        };
-
-        lightweight_delete_filter_step = std::make_shared<PrewhereExprStep>(std::move(step));
-    }
 
     if (!prewhere_actions.steps.empty())
         LOG_TRACE(log, "PREWHERE condition was split into {} steps: {}", prewhere_actions.steps.size(), prewhere_actions.dumpConditions());
@@ -325,14 +314,16 @@ bool MergeTreeSelectWithHybridSearchProcessor::readPrimaryKeyBin(Columns & out_c
         buffered_columns[i] = primary_key.data_types[i]->createColumn();
     }
 
-    MergeTreeReaderPtr reader = data_part->getReader(
+    auto part_info = std::make_shared<LoadedMergeTreeDataPartInfoForReader>(data_part, std::make_shared<AlterConversions>());
+
+    MergeTreeReaderPtr reader = createMergeTreeReader(
+        part_info,
         cols,
         storage_snapshot,
         MarkRanges{MarkRange(0, data_part->getMarksCount())},
         /*virtual_fields=*/ {},
         nullptr,
         context->getMarkCache().get(),
-        part_with_ranges.alter_conversions,
         reader_settings,
         {},
         {});
@@ -403,11 +394,12 @@ bool MergeTreeSelectWithHybridSearchProcessor::readPrimaryKeyBin(Columns & out_c
     return true;
 }
 
-void MergeTreeSelectWithHybridSearchProcessor::initializeRangeReaders()
+void MergeTreeSelectWithHybridSearchProcessor::initializeReadersChain()
 {
     PrewhereExprInfo all_prewhere_actions;
-    if (lightweight_delete_filter_step && task->getInfo().data_part->hasLightweightDelete())
-        all_prewhere_actions.steps.push_back(lightweight_delete_filter_step);
+
+    for (const auto & step : task->getInfo().mutation_steps)
+        all_prewhere_actions.steps.push_back(step);
 
     if (can_skip_perform_prefilter)
     {
@@ -415,13 +407,13 @@ void MergeTreeSelectWithHybridSearchProcessor::initializeRangeReaders()
             all_prewhere_actions.steps.push_back(step);
     }
 
-    task->initializeRangeReaders(all_prewhere_actions);
+    task->initializeReadersChain(all_prewhere_actions);
 }
 
 MergeTreeReadTask::BlockAndProgress MergeTreeSelectWithHybridSearchProcessor::readFromPart()
 {
     OpenTelemetry::SpanHolder span("MergeTreeSelectWithHybridSearchProcessor::readFromPart()");
-    if (!task->getMainRangeReader().isInitialized())
+    if (!task->getReadersChain().isInitialized())
     {
         /// Initialize primary key cache
         const auto & primary_key = storage_snapshot->metadata->getPrimaryKey();
@@ -438,7 +430,7 @@ MergeTreeReadTask::BlockAndProgress MergeTreeSelectWithHybridSearchProcessor::re
                 && isHybridSearchByPk(primary_key.column_names, ordered_names);
         }
 
-        initializeRangeReaders();
+        initializeReadersChain();
     }
 
     /// original read logic, considering prewhere optimization
@@ -465,13 +457,13 @@ MergeTreeReadTask::BlockAndProgress MergeTreeSelectWithHybridSearchProcessor::re
             return res;
     }
 
-    auto read_result = task->range_readers.main.read(rows_to_read, task->mark_ranges);
+    auto read_result = task->readers_chain.read(rows_to_read, task->mark_ranges, task->patches_mark_ranges);
 
     /// All rows were filtered. Repeat.
     if (read_result.num_rows == 0)
         read_result.columns.clear();
 
-    const auto & sample_block = task->getMainRangeReader().getSampleBlock();
+    const auto & sample_block = task->getReadersChain().getSampleBlock();
     if (read_result.num_rows != 0 && sample_block.columns() != read_result.columns.size())
         throw Exception(
             ErrorCodes::LOGICAL_ERROR,
@@ -872,13 +864,14 @@ catch (...)
     throw;
 }
 
-MergeTreeReadTaskPtr MergeTreeSelectWithHybridSearchProcessor::createTask(MarkRanges ranges) const
+MergeTreeReadTaskPtr MergeTreeSelectWithHybridSearchProcessor::createTask(MarkRanges ranges)
 {
     /// reader and pre_reader_for_step are put inside MergeTreeReadTask
     auto read_task_info = initializeReadTaskInfo();
     auto extras = getExtras();
 
-    MergeTreeReadTask::Readers task_readers = MergeTreeReadTask::createReaders(read_task_info, extras, ranges);
+    auto patches_ranges = ranges_in_patch_parts.getRanges(read_task_info->data_part, read_task_info->patch_parts, ranges);
+    MergeTreeReadTask::Readers task_readers = MergeTreeReadTask::createReaders(read_task_info, extras, ranges, patches_ranges);
 
     auto task_size_predictor = read_task_info->shared_size_predictor
         ? std::make_unique<MergeTreeBlockSizePredictor>(*read_task_info->shared_size_predictor)
@@ -888,6 +881,7 @@ MergeTreeReadTaskPtr MergeTreeSelectWithHybridSearchProcessor::createTask(MarkRa
         read_task_info,
         std::move(task_readers),
         std::move(ranges),
+        std::move(patches_ranges),
         std::move(task_size_predictor));
 }
 
@@ -903,15 +897,27 @@ MergeTreeReadTask::Extras MergeTreeSelectWithHybridSearchProcessor::getExtras() 
     };
 }
 
-MergeTreeReadTaskInfoPtr MergeTreeSelectWithHybridSearchProcessor::initializeReadTaskInfo() const
+MergeTreeReadTaskInfoPtr MergeTreeSelectWithHybridSearchProcessor::initializeReadTaskInfo()
 {
     MergeTreeReadTaskInfo read_task_info;
     
     read_task_info.data_part = data_part;
     read_task_info.part_index_in_query = part_with_ranges.part_index_in_query;
-    read_task_info.alter_conversions = part_with_ranges.alter_conversions;
+    read_task_info.alter_conversions = MergeTreeData::getAlterConversionsForPart(read_task_info.data_part, mutations_snapshot, storage.getContext());
 
-    LoadedMergeTreeDataPartInfoForReader part_info(part_with_ranges.data_part, part_with_ranges.alter_conversions);
+    auto options = GetColumnsOptions(GetColumnsOptions::AllPhysical)
+        .withExtendedObjects()
+        .withVirtuals()
+        .withSubcolumns();
+
+    LoadedMergeTreeDataPartInfoForReader part_info(part_with_ranges.data_part,  read_task_info.alter_conversions);
+    bool has_lightweight_delete = read_task_info.data_part->hasLightweightDelete() || read_task_info.alter_conversions->hasLightweightDelete();
+
+    if (reader_settings.apply_deleted_mask && has_lightweight_delete)
+    {
+        bool remove_filter_column = std::ranges::find(required_columns, RowExistsColumn::name) == required_columns.end();
+        read_task_info.mutation_steps.push_back(createLightweightDeleteStep(remove_filter_column));
+    }
 
     PrewhereInfoPtr prewhere_info_task = can_skip_perform_prefilter ? prewhere_info : nullptr;
 
@@ -920,12 +926,43 @@ MergeTreeReadTaskInfoPtr MergeTreeSelectWithHybridSearchProcessor::initializeRea
         storage_snapshot,
         required_columns,
         prewhere_info_task,
+        read_task_info.mutation_steps,
         actions_settings,
         reader_settings,
-        /*with_subcolumns=*/true);
+        /*with_subcolumns=*/ true);
+
+    if (read_task_info.alter_conversions->hasPatches())
+    {
+        auto all_read_columns = read_task_info.task_columns.getAllColumnNames();
+
+        /// Remove vector search column
+        for (auto it = all_read_columns.begin(); it != all_read_columns.end(); )
+        {
+            auto & read_col_name = *it;
+            if (isHybridSearchFunc(read_col_name) || isScoreColumnName(read_col_name))
+                it = all_read_columns.erase(it);
+            else
+                ++it;
+        }
+
+        auto all_read_columns_list = storage_snapshot->getColumnsByNames(options, all_read_columns);
+        read_task_info.patch_parts = read_task_info.alter_conversions->getPatchesForColumns(all_read_columns_list, reader_settings.apply_deleted_mask);
+
+        addPatchPartsColumns(
+            read_task_info.task_columns,
+            storage_snapshot,
+            options,
+            read_task_info.patch_parts,
+            all_read_columns,
+            has_lightweight_delete);
+
+        ranges_in_patch_parts.addPart(part_with_ranges.data_part, read_task_info.patch_parts, part_with_ranges.ranges);
+    }
 
     read_task_info.const_virtual_fields = shared_virtual_fields;
     read_task_info.const_virtual_fields.emplace("_part_index", read_task_info.part_index_in_query);
+
+    ranges_in_patch_parts.optimize();
 
     return std::make_shared<MergeTreeReadTaskInfo>(std::move(read_task_info));
 }
@@ -940,7 +977,7 @@ void MergeTreeSelectWithHybridSearchProcessor::executeSearch(MarkRanges mark_ran
         prewhere_info_copy->remove_prewhere_column = true;
     }
 
-    can_skip_perform_prefilter = executeSearch(base_search_manager, storage, storage_snapshot, data_part, block_size_params,
+    can_skip_perform_prefilter = executeSearch(base_search_manager, storage, storage_snapshot, data_part, mutations_snapshot, block_size_params,
                 mark_ranges, prewhere_info_copy, reader_settings, context, max_streams_for_prewhere);
 }
 
@@ -949,6 +986,7 @@ bool MergeTreeSelectWithHybridSearchProcessor::executeSearch(
     const MergeTreeData & storage_,
     const StorageSnapshotPtr & storage_snapshot_,
     const MergeTreeData::DataPartPtr & data_part_,
+    const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_,
     const MergeTreeReadTask::BlockSizeParams & block_size_params_,
     MarkRanges mark_ranges,
     const PrewhereInfoPtr & prewhere_info_copy,
@@ -982,8 +1020,8 @@ bool MergeTreeSelectWithHybridSearchProcessor::executeSearch(
         /// 1 read, then get the filtered part_offsets
         /// 2 perform vector scan based on part_offsets
         auto [filter, rough_set_filter] = performPrefilter(mark_ranges, prewhere_info_copy, storage_, storage_snapshot_, data_part_,
-                        block_size_params_, reader_settings_, context_, max_streams, consider_rough_filter);
-        
+                        mutations_snapshot_, block_size_params_, reader_settings_, context_, max_streams, consider_rough_filter);
+
         if (rough_set_filter)
         {
             for (const auto & range : mark_ranges)
@@ -998,6 +1036,11 @@ bool MergeTreeSelectWithHybridSearchProcessor::executeSearch(
                 filter->batch_set(start_row, end_row);
             }
             can_skip_perform_prefilter = true;
+        }
+        else if (!filter->any())
+        {
+            LOG_TRACE(getLogger("executeSearch"), "Quick return due to all false filter");
+            return can_skip_perform_prefilter;
         }
 
         LOG_TRACE(getLogger("executeSearch"), "can_skip_perform_prefilter = {}, rough_set_filter = {}", can_skip_perform_prefilter, rough_set_filter);
@@ -1221,6 +1264,7 @@ std::pair<AIDB::VIBitmapPtr, bool> MergeTreeSelectWithHybridSearchProcessor::per
     const MergeTreeData & storage_,
     const StorageSnapshotPtr & storage_snapshot_,
     const MergeTreeData::DataPartPtr & data_part_,
+    const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_,
     const MergeTreeReadTask::BlockSizeParams & block_size_params_,
     const MergeTreeReaderSettings & reader_settings_,
     ContextPtr context_,
@@ -1318,7 +1362,7 @@ std::pair<AIDB::VIBitmapPtr, bool> MergeTreeSelectWithHybridSearchProcessor::per
 
     /// Only one part
     RangesInDataParts parts_with_ranges;
-    parts_with_ranges.emplace_back(data_part_, std::make_shared<AlterConversions>(), 0, mark_ranges);
+    parts_with_ranges.emplace_back(data_part_, 0, mark_ranges);
 
     bool rough_set_filter = false;
     /// Read in multiple threads will use Async pulling executor
@@ -1336,6 +1380,7 @@ std::pair<AIDB::VIBitmapPtr, bool> MergeTreeSelectWithHybridSearchProcessor::per
 
         auto pipe = createReadFromPoolWithFilterFromPartSource(
             parts_with_ranges,
+            mutations_snapshot_,
             required_columns_prewhere,
             filter,
             storage_snapshot_,
@@ -1356,6 +1401,7 @@ std::pair<AIDB::VIBitmapPtr, bool> MergeTreeSelectWithHybridSearchProcessor::per
         /// Read in a single thread
         auto source = createReadInOrderFromPartsSource(
             parts_with_ranges,
+            mutations_snapshot_,
             required_columns_prewhere,
             storage_snapshot_,
             storage_.getLogName(),
@@ -1378,6 +1424,7 @@ std::pair<AIDB::VIBitmapPtr, bool> MergeTreeSelectWithHybridSearchProcessor::per
 
 VectorAndTextResultInDataParts MergeTreeSelectWithHybridSearchProcessor::selectPartsByIndexes(
     const RangesInDataParts & parts_with_ranges,
+    const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot,
     const StorageMetadataPtr & metadata_snapshot,
     const SelectQueryInfo & query_info,
     const std::vector<bool> & vec_support_two_stage_searches,
@@ -1424,16 +1471,16 @@ VectorAndTextResultInDataParts MergeTreeSelectWithHybridSearchProcessor::selectP
             MergeTreeHybridSearchManagerPtr hybrid_search_mgr;
             if (query_info.hybrid_search_info->vector_scan_info)
                 hybrid_search_mgr = std::make_shared<MergeTreeHybridSearchManager>(
-                    metadata_snapshot, query_info.hybrid_search_info, context, vec_support_two_stage_searches[0]);
+                    metadata_snapshot, mutations_snapshot, query_info.hybrid_search_info, context, vec_support_two_stage_searches[0]);
             else
                 hybrid_search_mgr
-                    = std::make_shared<MergeTreeHybridSearchManager>(metadata_snapshot, query_info.hybrid_search_info, context);
+                    = std::make_shared<MergeTreeHybridSearchManager>(metadata_snapshot, mutations_snapshot, query_info.hybrid_search_info, context);
 #if USE_FTS_INDEX
             hybrid_search_mgr->setBM25Stats(bm25_stats_in_table);
 #endif
             /// Get vector scan and text search
             mix_results.can_skip_perform_prefilter = executeSearch(hybrid_search_mgr, data, storage_snapshot_, data_part_,
-                        block_size_params_, mark_ranges, prewhere_info_copy, reader_settings_,
+                        mutations_snapshot, block_size_params_, mark_ranges, prewhere_info_copy, reader_settings_,
                         context, num_streams);
 
             if (query_info.hybrid_search_info->vector_scan_info)
@@ -1445,12 +1492,12 @@ VectorAndTextResultInDataParts MergeTreeSelectWithHybridSearchProcessor::selectP
         }
         else if (query_info.vector_scan_info)
         {
-            auto vector_scan_mgr = std::make_shared<MergeTreeVSManager>(metadata_snapshot, query_info.vector_scan_info,
+            auto vector_scan_mgr = std::make_shared<MergeTreeVSManager>(metadata_snapshot, mutations_snapshot, query_info.vector_scan_info,
                                         context, vec_support_two_stage_searches);
 
             /// Get vector scan
             mix_results.can_skip_perform_prefilter = executeSearch(vector_scan_mgr, data, storage_snapshot_, data_part_,
-                        block_size_params_, mark_ranges, prewhere_info_copy, reader_settings_,
+                        mutations_snapshot, block_size_params_, mark_ranges, prewhere_info_copy, reader_settings_,
                         context, num_streams);
 
             /// Support multiple distance functions
@@ -1465,7 +1512,7 @@ VectorAndTextResultInDataParts MergeTreeSelectWithHybridSearchProcessor::selectP
 #endif
             /// Get vector scan
             mix_results.can_skip_perform_prefilter = executeSearch(text_search_mgr, data, storage_snapshot_, data_part_,
-                        block_size_params_, mark_ranges, prewhere_info_copy, reader_settings_,
+                        mutations_snapshot, block_size_params_, mark_ranges, prewhere_info_copy, reader_settings_,
                         context, num_streams);
 
             if (text_search_mgr && text_search_mgr->preComputed())
@@ -1476,7 +1523,7 @@ VectorAndTextResultInDataParts MergeTreeSelectWithHybridSearchProcessor::selectP
             auto sparse_search_mgr = std::make_shared<MergeTreeSparseSearchManager>(metadata_snapshot, query_info.sparse_search_info, context);
 
             /// Get sparse search result
-            executeSearch(sparse_search_mgr, data, storage_snapshot_, data_part_,
+            executeSearch(sparse_search_mgr, data, storage_snapshot_, data_part_, mutations_snapshot,
                         block_size_params_, mark_ranges, prewhere_info_copy, reader_settings_,
                         context, num_streams);
 

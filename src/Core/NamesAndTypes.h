@@ -101,6 +101,7 @@ public:
 
     Names getNames() const;
     DataTypes getTypes() const;
+    NameSet getNameSet() const;
 
     /// Remove columns which names are not in the `names`.
     void filterColumns(const NameSet & names);

@@ -9,6 +9,7 @@
 #include <Storages/IStorage_fwd.h>
 #include <DataTypes/IDataType.h>
 #include <Core/Names.h>
+#include <Interpreters/ActionsDAG.h>
 
 namespace DB
 {
@@ -40,8 +41,9 @@ struct MutationCommand
         RENAME_COLUMN,
         MATERIALIZE_COLUMN,
         APPLY_DELETED_MASK,
-        ALTER_WITHOUT_MUTATION, /// pure metadata command, currently unusned
         LIGHTWEIGHT_DELETE, /// Perform lightweight delete in an optimized way
+        APPLY_PATCHES,
+        ALTER_WITHOUT_MUTATION, /// pure metadata command
     };
 
     Type type = EMPTY;
@@ -71,11 +73,19 @@ struct MutationCommand
     /// Column rename_to
     String rename_to = {};
 
+    /// A version of mutation to which command corresponds.
+    std::optional<UInt64> mutation_version = {};
+
+    /// True if column is read by mutation command to apply patch.
+    /// Required to distinguish read command used for MODIFY COLUMN.
+    bool read_for_patch = false;
+
     /// If parse_alter_commands, than consider more Alter commands as mutation commands
     static std::optional<MutationCommand> parse(ASTAlterCommand * command, bool parse_alter_commands = false);
 
     /// This command shouldn't stick with other commands
     bool isBarrierCommand() const;
+    bool affectsAllColumns() const;
 };
 
 /// Multiple mutation commands, possible from different ALTER queries
@@ -89,12 +99,26 @@ public:
     std::string toString() const;
     bool hasNonEmptyMutationCommands() const;
 
+    bool hasAnyUpdateCommand() const;
+    bool hasOnlyUpdateCommands() const;
+
     /// These set of commands contain barrier command and shouldn't
     /// stick with other commands. Commands from one set have already been validated
     /// to be executed without issues on the creation state.
     bool containBarrierCommand() const;
+    NameSet getAllUpdatedColumns() const;
 };
 
 using MutationCommandsConstPtr = std::shared_ptr<MutationCommands>;
+
+/// A pair of Actions DAG that is required to execute one step
+/// of mutation and the name of filter column if it's a filtering step.
+struct MutationActions
+{
+    ActionsDAG dag;
+    String filter_column_name;
+    bool project_input;
+    std::optional<UInt64> mutation_version;
+};
 
 }

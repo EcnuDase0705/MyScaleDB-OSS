@@ -535,7 +535,14 @@ void PipelineExecutor::spawnThreads(AcquiredSlotPtr slot)
         /// Start new thread
         pool->scheduleOrThrowOnError([this, thread_num, thread_group = CurrentThread::getGroup(), my_slot = std::move(slot)]
         {
-            ThreadGroupSwitcher switcher(thread_group, "QueryPipelineEx");
+            SCOPE_EXIT_SAFE(
+                if (thread_group)
+                    CurrentThread::detachFromGroupIfNotDetached();
+            );
+            setThreadName("QueryPipelineEx");
+
+            if (thread_group)
+                CurrentThread::attachToGroup(thread_group);
 
             try
             {

@@ -27,6 +27,11 @@
 namespace DB
 {
 
+namespace ErrorCodes
+{
+    extern const int ILLEGAL_HYBRID_SEARCH;
+}
+
 class HybridSearchFusionTransform final : public IAccumulatingTransform
 {
 public:
@@ -65,10 +70,10 @@ public:
         else if (isRankFusion(fusion_type_))
             fusion_type = HybridSearchFusionType::RRF;
         else
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown HybridSearch fusion type: {}", fusion_type_);
+            throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "Unknown HybridSearch fusion type: {}", fusion_type_);
 
         if (search_func_list.size() != 2)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "HybridSearch fusion only supports two search types");
+            throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "HybridSearch fusion only supports two search types");
     }
 
     void consume(Chunk block) override { chunks.push(std::move(block)); }

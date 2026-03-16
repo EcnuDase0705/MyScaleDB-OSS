@@ -4,6 +4,7 @@
 #include <ctime>
 #include <vector>
 #include <functional>
+#include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/MergeTree/MergeTreeDataPartTTLInfo.h>
 #include <Parsers/IAST_fwd.h>
 
@@ -33,6 +34,10 @@ public:
     /// Information about data part relevant to merge selecting strategy.
     struct Part
     {
+        /// Added for LWU
+        const std::string name;
+        const MergeTreePartInfo info;
+
         /// Size of data part in bytes.
         size_t size = 0;
 
@@ -50,7 +55,7 @@ public:
         const MergeTreeDataPartTTLInfos * ttl_infos = nullptr;
 
         /// Part compression codec definition.
-        ASTPtr compression_codec_desc;
+        ASTPtr compression_codec_desc = nullptr;
 
         bool shall_participate_in_merges = true;
 

@@ -234,6 +234,7 @@ namespace ErrorCodes
     extern const int INVALID_CONFIG_PARAMETER;
     extern const int NETWORK_ERROR;
     extern const int CORRUPTED_DATA;
+    extern const int UNEXPECTED_AUDIT_TYPE;
 }
 
 static std::string getCanonicalPath(std::string && path)
@@ -1498,6 +1499,66 @@ try
         fs::create_directories(sparse_index_store_path);
     }
 #endif
+
+    /// audit log types
+    {
+        if (config().has("logger.auditlog"))
+        {
+            std::string auditlog_types = config().getString("logger.auditlog_types");
+            std::unordered_set<Context::AuditLogTypes> types_set;
+
+            /// Default audit log type is DDL
+            if (auditlog_types.empty())
+                types_set.emplace(Context::AuditLogTypes::DDL);
+            else
+            {
+                std::string item;
+                ReadBufferFromString in(auditlog_types);
+
+                do
+                {
+                    readStringUntilComma(item, in);
+
+                    /// trim leading and tailing whitespaces
+                    auto start = item.find_first_not_of(" \t\r\n");
+                    auto end   = item.find_last_not_of(" \t\r\n");
+                    if (start != std::string::npos)
+                    {
+                        item = item.substr(start, end - start + 1);
+
+                        if (!item.empty())
+                        {
+                            auto upper_type = Poco::toUpper(item);
+                            if (upper_type == "USER")
+                                types_set.emplace(Context::AuditLogTypes::USER);
+                            else if (upper_type == "DDL")
+                                types_set.emplace(Context::AuditLogTypes::DDL);
+                            else if (upper_type == "DML")
+                                types_set.emplace(Context::AuditLogTypes::DML);
+                            else if (upper_type == "DCL")
+                                types_set.emplace(Context::AuditLogTypes::DCL);
+                            else if (upper_type == "MISC")
+                                types_set.emplace(Context::AuditLogTypes::MISC);
+                            else if (upper_type == "ALL")
+                                types_set.emplace(Context::AuditLogTypes::ALL);
+                            else
+                            {
+                                throw Exception(ErrorCodes::UNEXPECTED_AUDIT_TYPE,
+                                    "Unexpected audit type: {}, expected values are USER, DDL, DCL, MISC, ALL", item);
+                            }
+                        }
+                    }
+
+                    if (in.eof())
+                        break;
+
+                    in.ignore();
+                } while (true);
+            }
+
+            global_context->setAuditTypes(types_set);
+        }
+    }
 
     /// top_level_domains_lists
     {

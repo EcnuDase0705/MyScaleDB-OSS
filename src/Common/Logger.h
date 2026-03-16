@@ -68,3 +68,12 @@ bool hasLogger(const std::string & name);
 void disableLogging();
 
 bool isLoggingEnabled();
+
+/// Get Logger for audit
+LoggerPtr getAuditLogger();
+
+bool isAuditLogEnabled();
+
+void enableAuditLogging();
+
+void disableAuditLogging();

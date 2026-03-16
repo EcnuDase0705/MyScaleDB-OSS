@@ -48,7 +48,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
-    extern const int LOGICAL_ERROR;
+    extern const int INCORRECT_DATA;
     extern const int INCORRECT_QUERY;
     extern const int TANTIVY_BUILD_INDEX_INTERNAL_ERROR;
 }
@@ -94,7 +94,7 @@ MergeTreeIndexGranuleTantivy::granuleRowIdRangesHitted(roaring::Roaring64Map & t
 void MergeTreeIndexGranuleTantivy::serializeBinary(WriteBuffer & ostr) const
 {
     if (empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Attempt to write empty fts granule idx {}.", backQuote(index_name));
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Attempt to write empty fts granule idx {}.", backQuote(index_name));
 
     const auto & size_type = std::make_shared<DataTypeUInt32>();
     auto size_serialization = size_type->getDefaultSerialization();
@@ -111,7 +111,7 @@ void MergeTreeIndexGranuleTantivy::serializeBinary(WriteBuffer & ostr) const
 void MergeTreeIndexGranuleTantivy::deserializeBinary(ReadBuffer & istr, MergeTreeIndexVersion version)
 {
     if (version != 1)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown index version {}.", version);
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Unknown index version {}.", version);
 
     Field field_rows;
     const auto & size_type = std::make_shared<DataTypeUInt32>();
@@ -303,7 +303,7 @@ bool MergeTreeConditionTantivy::alwaysUnknownOrTrue() const
             rpn_stack.back() = arg1 || arg2;
         }
         else
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected function type in KeyCondition::RPNElement");
+            throw Exception(ErrorCodes::CUSTOM_SKIP_INDEX_SEARCH_INTERNAL_ERROR, "Unexpected function type in KeyCondition::RPNElement");
     }
     return rpn_stack[0];
 }

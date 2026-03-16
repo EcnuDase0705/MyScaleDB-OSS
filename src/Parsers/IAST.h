@@ -301,6 +301,7 @@ public:
         Select,
         Insert,
         Delete,
+        Update,
         Create,
         Drop,
         Undrop,
@@ -328,6 +329,7 @@ public:
         SetTransactionSnapshot,
         AsyncInsertFlush
     };
+
     /// Return QueryKind of this AST query.
     virtual QueryKind getQueryKind() const { return QueryKind::None; }
 

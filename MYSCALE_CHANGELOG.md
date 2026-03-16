@@ -1,5 +1,41 @@
 # MyScale Release Notes
 
+## 2026
+
+### [v2.4.0](http://gitlab.originhub.tech/database/clickhouse/-/tags/myscale-v2.4.0) - 2026-03-16
+
+Features & Improvements
+
+- Optimized performance for vector search queries that do not include a WHERE clause.
+ [!43](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/43) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+client.close()
+- Cherry-pick ClickHouse PR83399: Function reinterpret() function now supports conversion to Array(T) where T is a fixed-size data type.
+ [!44](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/44) ([Pang shanfeng](http://gitlab.originhub.tech/shanfengp)).
+- Support LightWeight Update
+ [!47](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/47) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+- Optimize query vector generation in expression analyzer for vector search
+ [!49](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/49) ([Libao Yang](http://gitlab.originhub.tech/LibaoYang)).
+- Optimize JSON parameter parsing for vector index build and vector search
+ [!50](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/50) ([Libao Yang](http://gitlab.originhub.tech/LibaoYang)).
+- Enhance myscale docker image configs
+ [!53](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/53) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+- Use github urls for submodules except search-index
+ [!54](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/54) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+- Move license to submodule
+ [!56](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/56) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+- Add audit log
+ [!58](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/58) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+- Update file README.md
+ [!59](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/59) ([Xue Wang](http://gitlab.originhub.tech/xuew)).
+- Refine logical errors to related other internal errors in AIDB
+ [!60](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/60) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+- Enabled AVX-512 compilation for improved myscale performance.
+ [!61](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/61) ([Weihao Li](http://gitlab.originhub.tech/Takenzz)).
+- Add myscale-check python script for healthy check
+ [!62](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/62) ([Jianmei Zhang](http://gitlab.originhub.tech/jianmeiz)).
+- Support armv8 myscale image
+ [!63](http://gitlab.originhub.tech/database/clickhouse/-/merge_requests/63) ([Pang shanfeng](http://gitlab.originhub.tech/shanfengp)).
+
 ## 2025
 
 ### [v2.3.0](http://gitlab.originhub.tech/database/clickhouse/-/tags/myscale-v2.3.0) - 2025-10-30

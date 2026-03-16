@@ -8,6 +8,7 @@
 #include <iostream>
 #include <sstream>
 
+#include <Common/Logger.h>
 #include <Poco/ConsoleChannel.h>
 #include <Poco/Logger.h>
 #include <Poco/Net/RemoteSyslogChannel.h>
@@ -197,6 +198,41 @@ void Loggers::buildLoggers(Poco::Util::AbstractConfiguration & config, Poco::Log
 
         split->addChannel(log, "syslog");
     }
+
+    const auto auditlog_path_prop = config.getString("logger.auditlog", "");
+    if (!auditlog_path_prop.empty())
+    {
+        const auto auditlog_path = renderFileNameTemplate(now, auditlog_path_prop);
+        createDirectory(auditlog_path);
+
+        audit_log_file = new Poco::FileChannel;
+        audit_log_file->setProperty(Poco::FileChannel::PROP_PATH, fs::weakly_canonical(auditlog_path));
+        audit_log_file->setProperty(Poco::FileChannel::PROP_ROTATION, config.getRawString("logger.auditlog_rotation", "100M"));
+        audit_log_file->setProperty(Poco::FileChannel::PROP_ARCHIVE, "timestamp");
+        audit_log_file->setProperty(Poco::FileChannel::PROP_TIMES, "local");
+        audit_log_file->setProperty(Poco::FileChannel::PROP_COMPRESS, config.getRawString("logger.compress", "true"));
+        audit_log_file->setProperty(Poco::FileChannel::PROP_STREAMCOMPRESS, config.getRawString("logger.stream_compress", "false"));
+        audit_log_file->setProperty(Poco::FileChannel::PROP_PURGECOUNT, config.getRawString("logger.count", "1"));
+        audit_log_file->setProperty(Poco::FileChannel::PROP_FLUSH, config.getRawString("logger.flush", "true"));
+        audit_log_file->setProperty(Poco::FileChannel::PROP_ROTATEONOPEN, config.getRawString("logger.rotateOnOpen", "false"));
+
+        Poco::AutoPtr<OwnPatternFormatter> pf;
+
+        if (config.getString("logger.formatting.type", "") == "json")
+            pf = new OwnJSONPatternFormatter(config);
+        else
+            pf = new OwnPatternFormatter;
+
+        Poco::AutoPtr<DB::OwnFormattingChannel> auditlog = new DB::OwnFormattingChannel(pf, audit_log_file);
+        auditlog->setLevel(Poco::Message::Priority::PRIO_NOTICE);
+        auditlog->open();
+        split->addChannel(auditlog, "auditlog");
+
+        /// Enable audit logging
+        enableAuditLogging();
+    }
+    else
+        disableAuditLogging();
 
     bool should_log_to_console = isatty(STDIN_FILENO) || isatty(STDERR_FILENO);
     bool color_logs_by_default = isatty(STDERR_FILENO);

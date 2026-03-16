@@ -55,8 +55,8 @@ struct VIDescription
     /// Index arguments, for example probability for bloom filter
     FieldVector arguments;
 
-    /// Vector index arguments json, for example metric type for vector build index
-    Poco::JSON::Object::Ptr parameters;
+    /// Vector index arguments, for example metric type for vector build index
+    std::unordered_map<String, String> index_parameters;
 
     /// Names of index column
     String column;
@@ -94,9 +94,6 @@ struct VIDescription
     /// Recalculate index with new columns because index expression may change
     /// if something change in columns.
     void recalculateWithNewColumns(const ColumnsDescription & new_columns);
-
-    /// Parse vector index build arguments
-    String parse_arg(String & input, const String verify_json, const String index_type, int _dim, bool check_parameter);
 };
 
 /// All secondary indices in storage

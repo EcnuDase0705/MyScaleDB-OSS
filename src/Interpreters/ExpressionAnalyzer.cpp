@@ -20,6 +20,7 @@
 #include <Interpreters/ArrayJoinAction.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ConcurrentHashJoin.h>
+#include <Common/FieldVisitorConvertToNumber.h>
 #include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/ExpressionAnalyzer.h>
@@ -580,7 +581,7 @@ void ExpressionAnalyzer::analyzeHybridSearch(ActionsDAG & temp_actions)
         if (hybrid_search_info->sparse_search_info)
             checkSparseIndex(metadata_snapshot, hybrid_search_info->sparse_search_info->sparse_column_name);
 
-        /// Get vector search type and dim from metadata, check paramaters in vector scan and add to vector_parameters
+        /// Get vector search type and dim from metadata, check paramaters in vector scan and add to search_parameters
         if (hybrid_search_info->vector_scan_info)
         {
             VSDescription & vec_scan_desc = const_cast<VSDescription &>(hybrid_search_info->vector_scan_info->vector_scan_descs[0]);
@@ -749,6 +750,51 @@ int ExpressionAnalyzer::LimitTopKBySettings(int topk)
     return topk;
 }
 
+namespace
+{
+
+/// Helper function to parse a single vector: Array -> Array(Float32)
+Array parseSingleVector(const Array & array_field)
+{
+    if (array_field.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Empty array is not allowed as query vector in distance function");
+
+    Array float32_array;
+    float32_array.reserve(array_field.size());
+
+    for (const auto & elem : array_field)
+    {
+        Float32 float32_val = applyVisitor(FieldVisitorConvertToNumber<Float32>(), elem);
+        float32_array.push_back(float32_val);
+    }
+
+    return float32_array;
+}
+
+/// Helper function to parse batch vectors: Array(Array) -> Array(Array(Float32))
+Array parseBatchVectors(const Array & array_field)
+{
+    if (array_field.empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Empty array is not allowed as query vector in batch distance function");
+
+    Array batch_array;
+    batch_array.reserve(array_field.size());
+
+    for (const auto & vector_elem : array_field)
+    {
+        if (vector_elem.getType() != Field::Types::Array)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "All elements must be arrays in batch distance function");
+
+        const auto & inner_array = vector_elem.safeGet<Array>();
+        Array float32_array = parseSingleVector(inner_array);
+        batch_array.push_back(Field(float32_array));
+    }
+
+    return batch_array;
+}
+
+} // anonymous namespace
+
 /// create vector scan description, used by HybridSearch and VectorScan
 VSDescription ExpressionAnalyzer::commonMakeVectorScanDescription(
     ActionsDAG & actions,
@@ -768,57 +814,92 @@ VSDescription ExpressionAnalyzer::commonMakeVectorScanDescription(
         vector_scan_desc.search_column_name = query_column->getColumnName();
     /// Not initialize dim here
 
-    const auto * dag_node = actions.tryFindInOutputs(query_vector->getColumnName());
-    if (!dag_node)
+    /// Get query vector from query_vector AST
+    /// Optimization: For literal arrays, extract directly from AST without going through ActionsDAG
+    /// This significantly improves performance for high-dimensional vectors
+    if (auto * literal = query_vector->as<ASTLiteral>())
     {
-        throw Exception(ErrorCodes::UNKNOWN_IDENTIFIER,
-            "Unknown identifier '{}' in distance function", query_vector->getColumnName());
-    }
-
-    LOG_DEBUG(getLogger(), "dag_node's node type: {}", dag_node->type);
-    if (dag_node->column)
-    {
-        if (!isColumnConst(*dag_node->column))
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong const query vector type for argument {} in distance function", query_vector->getColumnName());
-        // query_column means the specific vector content.
-        vector_scan_desc.query_column = dag_node->column;
-    }
-    else if (dag_node->function && (dag_node->function->getName() == "identity" || dag_node->function->getName() == "__scalarSubqueryResult"))
-    {
-        // In cases with nested subquery, scalar subquery is not replaced with a const value if only analyze is requested.
-    }
-    else if (query_vector->as<ASTFunction>())
-    {
-        // In cases with lambda function, non-const columns require execution.
-        Block temp_block = {{DataTypeUInt8().createColumnConst(1, 0), std::make_shared<DataTypeUInt8>(), "_dummy"}};
-        ColumnWithTypeAndName * new_query_column;
-        try
+        if (literal->value.getType() == Field::Types::Array)
         {
-            auto function_ast = query_vector->clone();
-            auto syntax_result = TreeRewriter(getContext()).analyze(function_ast, {{"_dummy", std::make_shared <DataTypeUInt8>()}});
-            auto tmp_actions = ExpressionAnalyzer(function_ast, syntax_result, getContext()).getActions(false);
+            const auto & array_field = literal->value.safeGet<Array>();
 
-            tmp_actions->execute(temp_block, false);
-            new_query_column = temp_block.findByName(query_vector->getColumnName());
+            // Determine if it's batch distance by checking function name
+            bool is_batch = isBatchDistance(function_col_name);
+
+            try
+            {
+                if (is_batch)
+                {
+                    // Handle batch distance: Array(Array(Float32))
+                    Array batch_array = parseBatchVectors(array_field);
+                    DataTypePtr target_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>()));
+                    vector_scan_desc.query_column = target_type->createColumnConst(1, Field(batch_array));
+                }
+                else
+                {
+                    // Handle single vector: Array(Float32)
+                    Array float32_array = parseSingleVector(array_field);
+                    DataTypePtr target_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>());
+                    vector_scan_desc.query_column = target_type->createColumnConst(1, Field(float32_array));
+                }
+            }
+            catch(...)
+            {
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Failed to convert query vector to Array in distance function");
+            }
         }
-        catch(...)
+        else
         {
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "An exception occurred while executing the argument {} in distance function", query_vector->getColumnName());
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Query vector must be an array in distance function");
         }
-        if(!new_query_column->column || !checkColumn<ColumnArray>(*new_query_column->column))
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong query vector type for argument {} in distance function", query_vector->getColumnName());
-        vector_scan_desc.query_column = new_query_column->column;
     }
     else
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong query vector type for argument {} in distance function", query_vector->getColumnName());
+    {
+        getRootActionsNoMakeSet(query_vector, actions);
+        const auto * dag_node = actions.tryFindInOutputs(query_vector->getColumnName());
+        if (!dag_node)
+        {
+            throw Exception(ErrorCodes::UNKNOWN_IDENTIFIER,
+                "Unknown identifier '{}' in distance function", query_vector->getColumnName());
+        }
 
-    vector_scan_desc.query_column_name = query_vector->getColumnName();
+        LOG_DEBUG(getLogger(), "dag_node's node type: {}", dag_node->type);
+        if (dag_node->column)
+        {
+            if (!isColumnConst(*dag_node->column))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong const query vector type for argument {} in distance function", query_vector->getColumnName());
+            // query_column means the specific vector content.
+            vector_scan_desc.query_column = dag_node->column;
+        }
+        else if (dag_node->function && (dag_node->function->getName() == "identity" || dag_node->function->getName() == "__scalarSubqueryResult"))
+        {
+            // In cases with nested subquery, scalar subquery is not replaced with a const value if only analyze is requested.
+        }
+        else if (query_vector->as<ASTFunction>())
+        {
+            // In cases with lambda function, non-const columns require execution.
+            Block temp_block = {{DataTypeUInt8().createColumnConst(1, 0), std::make_shared<DataTypeUInt8>(), "_dummy"}};
+            ColumnWithTypeAndName * new_query_column;
+            try
+            {
+                auto function_ast = query_vector->clone();
+                auto syntax_result = TreeRewriter(getContext()).analyze(function_ast, {{"_dummy", std::make_shared <DataTypeUInt8>()}});
+                auto tmp_actions = ExpressionAnalyzer(function_ast, syntax_result, getContext()).getActions(false);
 
-    LOG_DEBUG(
-        getLogger(),
-        "[commonMakeVectorScanDescription] search_column: {}, query_column: {}",
-        vector_scan_desc.search_column_name,
-        vector_scan_desc.query_column_name);
+                tmp_actions->execute(temp_block, false);
+                new_query_column = temp_block.findByName(query_vector->getColumnName());
+            }
+            catch(...)
+            {
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "An exception occurred while executing the argument {} in distance function", query_vector->getColumnName());
+            }
+            if(!new_query_column->column || !checkColumn<ColumnArray>(*new_query_column->column))
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong query vector type for argument {} in distance function", query_vector->getColumnName());
+            vector_scan_desc.query_column = new_query_column->column;
+        }
+        else
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong query vector type for argument {} in distance function", query_vector->getColumnName());
+    }
 
     /// vector search type from syntax result
     vector_scan_desc.vector_search_type = vector_search_type;
@@ -843,8 +924,6 @@ bool ExpressionAnalyzer::makeVectorScanDescriptions(ActionsDAG & actions)
         {
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "wrong argument number in distance function");
         }
-
-        getRootActionsNoMakeSet(node->arguments, actions);
 
         /// Save parameters, parse and check parameters will be done in analyzeVectorScan()
         Array parameters = (node->parameters) ? getAggregateFunctionParametersArray(node->parameters, "", getContext()) : Array();

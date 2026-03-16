@@ -55,7 +55,7 @@ String IndexStore::updateFullIndexPathInStore(const String & new_part_path_in_st
     if (this->index_reader_status)
     {
         throw DB::Exception(
-            ErrorCodes::LOGICAL_ERROR,
+            ErrorCodes::CUSTOM_SKIP_INDEX_BUILD_INTERNAL_ERROR,
             "Can't update index store path: `{}`, new part full path: `{}`, cause `index_reader_status` is true",
             this->index_files_manager->getFullIndexPathInStore(),
             new_part_path_in_store);

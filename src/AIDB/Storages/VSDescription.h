@@ -15,6 +15,9 @@
 
 #pragma once
 
+#include <string>
+#include <unordered_map>
+#include <AIDB/Utils/CommonUtils.h>
 #include <AggregateFunctions/IAggregateFunction.h>
 #include <Core/ColumnNumbers.h>
 #include <Core/Names.h>
@@ -22,8 +25,6 @@
 #include <Poco/JSON/JSON.h>
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Stringifier.h>
-#include <Poco/JSON/Parser.h>
-#include <AIDB/Utils/CommonUtils.h>
 
 namespace Search
 {
@@ -38,17 +39,14 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
 }
 
-// namespace JSONBuilder { class JSONMap; }
-
 struct VSDescription
 {
     Array parameters;        /// Parameters of the (parametric) vector scan function.
-
-    Poco::JSON::Object::Ptr vector_parameters;         /// Parameters of the (parametric) vector scan function. Such as: for IVFFLAT index, nprobe=128
+    std::unordered_map<String, String> search_parameters;  /// Only validated parameters will be passed to the search index
 
     String search_column_name;      /// used if no `arguments` are specified.
     ColumnPtr query_column;         /// const column for query
-    String query_column_name;
+
     String column_name;             /// What name to use for a column with vector scan function values
     String search_index_name;       /// index name used for vector scan (support multiple indexes on a vector column)
 

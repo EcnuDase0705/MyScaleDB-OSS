@@ -263,6 +263,9 @@ struct ContextSharedPart : boost::noncopyable
     String tantivy_index_store_path;                         /// Path to the directory of tantivy index store.
     String sparse_index_store_path;                          /// Path to the directory of sparse index store.
 
+    /// Types enabled to audit
+    mutable std::unordered_set<Context::AuditLogTypes> audit_types TSA_GUARDED_BY(mutex);
+
     /// All temporary files that occur when processing the requests accounted here.
     /// Child scopes for more fine-grained accounting are created per user/query/etc.
     /// Initialized once during server startup.
@@ -894,6 +897,7 @@ ContextData::ContextData(const ContextData &o) :
     merge_tree_all_ranges_callback(o.merge_tree_all_ranges_callback),
     parallel_replicas_group_uuid(o.parallel_replicas_group_uuid),
     client_protocol_version(o.client_protocol_version),
+    partition_id_to_max_block(o.partition_id_to_max_block),
     query_access_info(std::make_shared<QueryAccessInfo>(*o.query_access_info)),
     query_factories_info(o.query_factories_info),
     query_privileges_info(o.query_privileges_info),
@@ -5874,6 +5878,30 @@ void Context::resetSparseSearchInfo() const
     right_sparse_search_info = nullptr;
 }
 
+bool Context::isEnabledAuditType(const Context::AuditLogTypes & audit_type) const
+{
+    std::unordered_set<Context::AuditLogTypes> enabled_audit_types;
+    {
+        std::lock_guard lock(shared->mutex);
+        enabled_audit_types = shared->audit_types;
+    }
+
+    return enabled_audit_types.contains(audit_type) || enabled_audit_types.contains(AuditLogTypes::ALL);
+}
+
+void Context::setAuditTypes(const std::unordered_set<Context::AuditLogTypes> & audit_types) const
+{
+    std::lock_guard lock(shared->mutex);
+    shared->audit_types.clear();
+    shared->audit_types = audit_types;
+}
+
+void Context::resetAuditTypes() const
+{
+    std::lock_guard lock(shared->mutex);
+    shared->audit_types.clear();
+}
+
 WriteSettings Context::getWriteSettings() const
 {
     WriteSettings res;
@@ -5981,6 +6009,17 @@ UInt64 Context::getClientProtocolVersion() const
 void Context::setClientProtocolVersion(UInt64 version)
 {
     client_protocol_version = version;
+}
+
+void Context::setPartitionIdToMaxBlock(const UUID & table_uuid, PartitionIdToMaxBlockPtr partitions)
+{
+    partition_id_to_max_block[table_uuid] = std::move(partitions);
+}
+
+PartitionIdToMaxBlockPtr Context::getPartitionIdToMaxBlock(const UUID & table_uuid) const
+{
+    auto it = partition_id_to_max_block.find(table_uuid);
+    return it != partition_id_to_max_block.end() ? it->second : nullptr;
 }
 
 const ServerSettings & Context::getServerSettings() const

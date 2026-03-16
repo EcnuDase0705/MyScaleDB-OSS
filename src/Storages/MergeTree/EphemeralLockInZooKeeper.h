@@ -1,12 +1,10 @@
 #pragma once
 
-#include "ReplicatedMergeTreeMutationEntry.h"
-
+#include <Storages/MergeTree/ReplicatedMergeTreeMutationEntry.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/Exception.h>
 #include <IO/ReadHelpers.h>
 
-#include <map>
 #include <optional>
 
 
@@ -28,7 +26,8 @@ class EphemeralLockInZooKeeper : public boost::noncopyable
 {
     template<typename T>
     friend std::optional<EphemeralLockInZooKeeper> createEphemeralLockInZooKeeper(
-        const String & path_prefix_, const String & temp_path, const ZooKeeperWithFaultInjectionPtr & zookeeper_, const T & deduplication_path);
+        const String & path_prefix_, const String & temp_path, const ZooKeeperWithFaultInjectionPtr & zookeeper_, const T & deduplication_path,
+        const std::optional<String> & znode_data);
 
 protected:
     EphemeralLockInZooKeeper(const String & path_prefix_, const ZooKeeperWithFaultInjectionPtr & zookeeper_, const String & path_, const String & conflict_path_ = "");
@@ -111,14 +110,18 @@ private:
 
 template<typename T>
 std::optional<EphemeralLockInZooKeeper> createEphemeralLockInZooKeeper(
-    const String & path_prefix_, const String & temp_path, const ZooKeeperWithFaultInjectionPtr & zookeeper_, const T & deduplication_path);
+    const String & path_prefix_, const String & temp_path, const ZooKeeperWithFaultInjectionPtr & zookeeper_, const T & deduplication_path,
+    const std::optional<String> & znode_data);
 
 /// Acquires block number locks in all partitions.
 class EphemeralLocksInAllPartitions : public boost::noncopyable
 {
 public:
     EphemeralLocksInAllPartitions(
-        const String & block_numbers_path, const String & path_prefix, const String & temp_path,
+        const String & block_numbers_path,
+        const String & path_prefix,
+        const String & temp_path,
+        const std::optional<String> & znode_data,
         zkutil::ZooKeeper & zookeeper_);
 
     EphemeralLocksInAllPartitions() = default;
@@ -166,23 +169,26 @@ public:
     PartitionBlockNumbersHolder(const PartitionBlockNumbersHolder &) = delete;
     PartitionBlockNumbersHolder & operator=(const PartitionBlockNumbersHolder &) = delete;
 
+    PartitionBlockNumbersHolder(PartitionBlockNumbersHolder &&) = default;
+    PartitionBlockNumbersHolder & operator=(PartitionBlockNumbersHolder &&) = default;
+
     using BlockNumbersType = ReplicatedMergeTreeMutationEntry::BlockNumbersType;
 
     PartitionBlockNumbersHolder() = default;
+
     PartitionBlockNumbersHolder(
         BlockNumbersType block_numbers_, std::optional<EphemeralLocksInAllPartitions> locked_block_numbers_holder)
         : block_numbers(std::move(block_numbers_))
         , multiple_partitions_holder(std::move(locked_block_numbers_holder))
     {
     }
+
     PartitionBlockNumbersHolder(
         BlockNumbersType block_numbers_, std::optional<EphemeralLockInZooKeeper> locked_block_numbers_holder)
         : block_numbers(std::move(block_numbers_))
         , single_partition_holder(std::move(locked_block_numbers_holder))
     {
     }
-
-    PartitionBlockNumbersHolder & operator=(PartitionBlockNumbersHolder &&) = default;
 
     const BlockNumbersType & getBlockNumbers() const { return block_numbers; }
 

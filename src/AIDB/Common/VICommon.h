@@ -76,6 +76,7 @@ namespace ErrorCodes
     extern const int BAD_ARGUMENTS;
     extern const int STD_EXCEPTION;
     extern const int UNKNOWN_EXCEPTION;
+    extern const int UNEXPECTED_DATA_TYPE;
 }
 }
 
@@ -189,7 +190,7 @@ inline VIType fallbackToFlat(const Search::DataType &search_type)
         case Search::DataType::BinaryVector:
             return VIType::BinaryFLAT;
         default:
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Unsupported vector search type");
+            throw DB::Exception(DB::ErrorCodes::UNEXPECTED_DATA_TYPE, "Unsupported vector search type");
     }
 }
 

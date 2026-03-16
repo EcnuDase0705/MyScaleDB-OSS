@@ -1,0 +1,58 @@
+server:
+  host: localhost
+  port: 8123
+  user: default
+  password: ""
+
+thresholds:
+  default:
+    warning: 70
+    critical: 90
+
+  cpu:
+    warning: 70  # percent
+    critical: 90
+
+  memory:
+    warning: 80  # percent
+    critical: 95
+
+  longest_query:
+    warning: 30     # seconds
+    critical: 60
+
+  connections:
+    warning: 80     # count
+    critical: 100
+
+  disks:
+    warning: 10  # percent
+    critical: 5
+
+  users:
+    warning: 80     # count
+    critical: 100
+
+  replication_queue:
+    warning: 50    # size
+    critical: 80
+
+  merge:
+    warning: 300    # seconds
+    critical: 900
+
+  parts_count:
+    warning: 800   # count
+    critical: 1000
+
+  replicas:
+    warning: 300  # seconds
+    critical: 900
+
+  fetches:
+    warning: 300  # seconds
+    critical: 900
+
+  mutations:
+    warning: 100  # counts
+    critical: 300

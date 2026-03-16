@@ -308,6 +308,33 @@ enum class ParallelReplicasCustomKeyFilterType : uint8_t
 
 DECLARE_SETTING_ENUM(ParallelReplicasCustomKeyFilterType)
 
+enum class AlterUpdateMode : uint8_t
+{
+    HEAVY,
+    LIGHTWEIGHT,
+    LIGHTWEIGHT_FORCE,
+};
+
+DECLARE_SETTING_ENUM(AlterUpdateMode)
+
+enum class UpdateParallelMode : uint8_t
+{
+    SYNC,
+    ASYNC,
+    AUTO,
+};
+
+DECLARE_SETTING_ENUM(UpdateParallelMode)
+
+enum class LightweightDeleteMode : uint8_t
+{
+    ALTER_UPDATE,
+    LIGHTWEIGHT_UPDATE,
+    LIGHTWEIGHT_UPDATE_FORCE,
+};
+
+DECLARE_SETTING_ENUM(LightweightDeleteMode)
+
 enum class LightweightMutationProjectionMode : uint8_t
 {
     THROW,

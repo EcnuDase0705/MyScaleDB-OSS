@@ -93,7 +93,13 @@ static std::initializer_list<std::pair<ClickHouseVersion, SettingsChangesHistory
             {"type_json_skip_duplicated_paths", false, false, "Allow to skip duplicated paths during JSON parsing"},
             {"allow_experimental_vector_similarity_index", false, false, "Added new setting to allow experimental vector similarity indexes"},
             {"input_format_try_infer_datetimes_only_datetime64", true, false, "Allow to infer DateTime instead of DateTime64 in data formats"},
-            {"max_autoincrement_series", 1000, 1000, "A new setting"}
+            {"max_autoincrement_series", 1000, 1000, "A new setting"},
+            {"update_sequential_consistency", true, true, "A new setting"},
+            {"update_parallel_mode", "auto", "auto", "A new setting"},
+            {"lightweight_delete_mode", "alter_update", "alter_update", "A new setting"},
+            {"alter_update_mode", "heavy", "heavy", "A new setting"},
+            {"apply_patch_parts", false, true, "A new setting"},
+            {"allow_experimental_lightweight_update", false, false, "A new setting"}
         }
     },
     {"24.7",

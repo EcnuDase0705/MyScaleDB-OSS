@@ -112,4 +112,6 @@ void logExceptionBeforeStart(
     ASTPtr ast,
     const std::shared_ptr<OpenTelemetry::SpanHolder> & query_span,
     UInt64 elapsed_millliseconds);
+
+void auditLog(const QueryLogElement & elem, const ContextPtr context);
 }

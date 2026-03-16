@@ -44,9 +44,9 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CORRUPTED_DATA;
-    extern const int LOGICAL_ERROR;
-    extern const int VECTOR_INDEX_CACHE_LOAD_ERROR;
-    extern const int INVALID_VECTOR_INDEX;
+    extern const int VECTOR_INDEX_INTERNAL_ERROR;
+    extern const int UNEXPECTED_DATA_TYPE;
+    extern const int NOT_FOUND_EXPECTED_DATA_PART;
 }
 
 class IMergeTreeDataPart;
@@ -217,7 +217,7 @@ public:
     {
         auto lock_part = data_part.lock();
         if (!lock_part)
-            throw VIException(ErrorCodes::LOGICAL_ERROR, "Data part is expired.");
+            throw VIException(ErrorCodes::NOT_FOUND_EXPECTED_DATA_PART, "Data part is expired.");
         return lock_part;
     }
 
@@ -237,7 +237,7 @@ public:
         write_event_log(VIEventLogElement::LOAD_START);
         auto cache_keys = getCachedSegmentKeys();
         if (cache_keys.empty())
-            throw VIException(ErrorCodes::LOGICAL_ERROR, "No cache key for segment, it is a bug.");
+            throw VIException(ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "No cache key for segment, it is a bug.");
 
         bool success = VICacheManager::getInstance()->load(cache_keys.front(), [vi_entry]() { return vi_entry; }) != nullptr;
         write_event_log(success ? VIEventLogElement::LOAD_SUCCEED : VIEventLogElement::LOAD_FAILED);
@@ -441,7 +441,7 @@ public:
     MergeIdMapsPtr getOrInitMergeMaps(bool need_initialize = true)
     {
         if (!merged_maps)
-            throw VIException(ErrorCodes::LOGICAL_ERROR, "Merged maps is not inited.");
+            throw VIException(ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "Merged maps is not inited.");
         if (need_initialize && !merged_maps->isInited())
         {
             auto lock_part = this->getDataPart();
@@ -473,7 +473,7 @@ SegmentPtr createSegment(const VIDescription & vec_desc, Args &&... args)
         case Search::DataType::BinaryVector:
             return std::make_shared<SimpleSegment<Search::DataType::BinaryVector>>(vec_desc, std::forward<Args>(args)...);
         default:
-            throw VIException(ErrorCodes::LOGICAL_ERROR, "Unknown data type");
+            throw VIException(ErrorCodes::UNEXPECTED_DATA_TYPE, "Unknown data type");
     }
 };
 
@@ -487,7 +487,7 @@ SegmentPtr createVIDecoupleSegment(const VIDescription & vec_desc, Args &&... ar
         case Search::DataType::BinaryVector:
             return std::make_shared<DecoupleSegment<Search::DataType::BinaryVector>>(vec_desc, std::forward<Args>(args)...);
         default:
-            throw VIException(ErrorCodes::LOGICAL_ERROR, "Unknown data type");
+            throw VIException(ErrorCodes::UNEXPECTED_DATA_TYPE, "Unknown data type");
     }
 }
 

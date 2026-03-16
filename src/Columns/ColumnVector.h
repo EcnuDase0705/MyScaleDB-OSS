@@ -292,6 +292,8 @@ public:
 
     ColumnPtr compress() const override;
 
+    void updateAt(const IColumn & src, size_t dst_pos, size_t src_pos) override;
+
     /// Replace elements that match the filter with zeroes. If inverted replaces not matched elements.
     void applyZeroMap(const IColumn::Filter & filt, bool inverted = false);
 

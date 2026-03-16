@@ -25,7 +25,7 @@ namespace DB
 
 namespace ErrorCodes
 {
-    extern const int LOGICAL_ERROR;
+    extern const int INVALID_VECTOR_INDEX;
 }
 
 ASTVIDeclaration::ASTVIDeclaration(ASTPtr type, const String & name_, const String & column_)
@@ -34,7 +34,7 @@ ASTVIDeclaration::ASTVIDeclaration(ASTPtr type, const String & name_, const Stri
     if (type)
     {
         if (!dynamic_cast<const ASTFunction *>(type.get()))
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Vector index declaration type must be a function");
+            throw Exception(ErrorCodes::INVALID_VECTOR_INDEX, "Vector index declaration type must be a function");
         children.push_back(type);
     }
 }
@@ -57,7 +57,7 @@ std::shared_ptr<ASTFunction> ASTVIDeclaration::getType() const
         return nullptr;
     auto func_ast = std::dynamic_pointer_cast<ASTFunction>(children[type_idx]);
     if (!func_ast)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Vector index declaration type must be a function");
+        throw Exception(ErrorCodes::INVALID_VECTOR_INDEX, "Vector index declaration type must be a function");
     return func_ast;
 }
 

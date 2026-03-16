@@ -23,7 +23,7 @@
 
 namespace DB::ErrorCodes
 {
-extern const int LOGICAL_ERROR;
+    extern const int VECTOR_INDEX_CACHE_LOAD_ERROR;
 }
 
 namespace CurrentMetrics
@@ -70,7 +70,7 @@ CachedSegmentHolderPtr VICacheManager::get(const CachedSegmentKey & cache_key)
 {
     if (!cache)
     {
-        throw VIException(DB::ErrorCodes::LOGICAL_ERROR, "cache not allocated");
+        throw VIException(DB::ErrorCodes::VECTOR_INDEX_CACHE_LOAD_ERROR, "cache not allocated");
     }
 
     auto value = cache->get(cache_key);
@@ -82,7 +82,7 @@ void VICacheManager::put(const CachedSegmentKey & cache_key, CachedSegmentPtr in
 {
     if (!cache)
     {
-        throw VIException(DB::ErrorCodes::LOGICAL_ERROR, "cache not allocated");
+        throw VIException(DB::ErrorCodes::VECTOR_INDEX_CACHE_LOAD_ERROR, "cache not allocated");
     }
     LOG_INFO(log, "Put into cache: cache_key = {}", cache_key.toString());
 
@@ -144,7 +144,7 @@ CachedSegmentHolderPtr VICacheManager::load(const CachedSegmentKey & cache_key,
 {
     if (!cache)
     {
-        throw VIException(DB::ErrorCodes::LOGICAL_ERROR, "load: cache not allocated");
+        throw VIException(DB::ErrorCodes::VECTOR_INDEX_CACHE_LOAD_ERROR, "load: cache not allocated");
     }
     LOG_INFO(log, "Start loading cache: cache_key = {}", cache_key.toString());
 

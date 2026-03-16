@@ -16,34 +16,12 @@
 #include <Storages/MergeTree/MergeTask.h>
 #include <Storages/MergeTree/ActiveDataPartSet.h>
 
-#include <Processors/Transforms/TTLTransform.h>
-#include <Processors/Transforms/TTLCalcTransform.h>
-#include <Processors/Transforms/DistinctSortedTransform.h>
-#include <Processors/Merges/MergingSortedTransform.h>
-#include <Processors/Merges/CollapsingSortedTransform.h>
-#include <Processors/Merges/SummingSortedTransform.h>
-#include <Processors/Merges/ReplacingSortedTransform.h>
-#include <Processors/Merges/GraphiteRollupSortedTransform.h>
-#include <Processors/Merges/AggregatingSortedTransform.h>
-#include <Processors/Merges/VersionedCollapsingTransform.h>
-#include <Processors/Sources/SourceFromSingleChunk.h>
-#include <Processors/Transforms/ExpressionTransform.h>
-#include <Processors/Transforms/MaterializingTransform.h>
-#include <Interpreters/MutationsInterpreter.h>
-#include <Interpreters/MergeTreeTransaction.h>
 #include <Interpreters/Context.h>
 #include <base/interpolate.h>
-#include <Common/typeid_cast.h>
-#include <Common/escapeForFileName.h>
-#include <Parsers/queryToString.h>
-
-#include <cmath>
-#include <ctime>
-#include <numeric>
+#include <base/insertAtEnd.h>
 
 #include <AIDB/Common/VectorIndicesMgr.h>
 #include <boost/algorithm/string/replace.hpp>
-
 
 namespace CurrentMetrics
 {
@@ -213,7 +191,7 @@ MergeTreeDataMergerMutator::PartitionIdsHint MergeTreeDataMergerMutator::getPart
     {
         if (range.empty())
             continue;
-        const String & partition_id = range.front().getDataPartPtr()->info.partition_id;
+        const String & partition_id = range.front().getDataPartPtr()->info.getPartitionId();
         if (partition_id != curr_partition)
         {
             curr_partition = partition_id;
@@ -257,18 +235,20 @@ MergeTreeData::DataPartsVector MergeTreeDataMergerMutator::getDataPartsToSelectM
 
     std::erase_if(res, [partitions_hint](const auto & part)
     {
-        return !partitions_hint->contains(part->info.partition_id);
+        return !partitions_hint->contains(part->info.getPartitionId());
     });
     return res;
 }
 
 MergeTreeData::DataPartsVector MergeTreeDataMergerMutator::getDataPartsToSelectMergeFrom(const MergeTreeTransactionPtr & txn) const
 {
+    MergeTreeData::DataPartsKinds affordable_kinds{MergeTreeData::DataPartKind::Regular, MergeTreeData::DataPartKind::Patch};
+
     MergeTreeData::DataPartsVector res;
     if (!txn)
     {
         /// Simply get all active parts
-        return data.getDataPartsVectorForInternalUsage();
+        return data.getDataPartsVectorForInternalUsage({MergeTreeData::DataPartState::Active}, affordable_kinds);
     }
 
     /// Merge predicate (for simple MergeTree) allows to merge two parts only if both parts are visible for merge transaction.
@@ -283,8 +263,8 @@ MergeTreeData::DataPartsVector MergeTreeDataMergerMutator::getDataPartsToSelectM
 
     {
         auto lock = data.lockParts();
-        active_parts = data.getDataPartsVectorForInternalUsage({MergeTreeData::DataPartState::Active}, lock);
-        outdated_parts = data.getDataPartsVectorForInternalUsage({MergeTreeData::DataPartState::Outdated}, lock);
+        active_parts = data.getDataPartsVectorForInternalUsage({MergeTreeData::DataPartState::Active}, affordable_kinds, lock);
+        outdated_parts = data.getDataPartsVectorForInternalUsage({MergeTreeData::DataPartState::Outdated}, affordable_kinds, lock);
     }
 
     ActiveDataPartSet active_parts_set{data.format_version};
@@ -356,7 +336,7 @@ MergeTreeDataMergerMutator::MergeSelectingInfo MergeTreeDataMergerMutator::getPo
 
     for (const MergeTreeData::DataPartPtr & part : data_parts)
     {
-        const String & partition_id = part->info.partition_id;
+        const String & partition_id = part->info.getPartitionId();
 
         if (!prev_partition_id || partition_id != *prev_partition_id)
         {
@@ -535,7 +515,15 @@ SelectPartsDecision MergeTreeDataMergerMutator::selectPartsToMergeFromRanges(
     }
 
     LOG_DEBUG(log, "Selected {} parts from {} to {}", parts.size(), parts.front()->name, parts.back()->name);
-    future_part->assign(std::move(parts));
+
+    if (data.getSettings()->apply_patches_on_merge)
+    {
+        future_part->parts = std::move(parts);
+        future_part->merge_selector_parts_range = std::move(parts_to_merge);
+    }
+    else
+        future_part->assign(std::move(parts), /*patch_parts_=*/ {});
+
     return SelectPartsDecision::SELECTED;
 }
 
@@ -647,7 +635,25 @@ SelectPartsDecision MergeTreeDataMergerMutator::selectAllPartsToMergeWithinParti
     }
 
     LOG_DEBUG(log, "Selected {} parts from {} to {}", parts.size(), parts.front()->name, parts.back()->name);
-    future_part->assign(std::move(parts));
+
+    if (data.getSettings()->apply_patches_on_merge)
+    {
+        /// Construct simple PartsRange with name and info
+        IMergeSelector::PartsRange result;
+        for (const auto & part : parts)
+        {
+            result.push_back(IMergeSelector::Part
+            {
+                .name = part->name,
+                .info = part->info,
+            });
+        }
+
+        future_part->merge_selector_parts_range = std::move(result);
+        future_part->parts = std::move(parts);
+    }
+    else
+        future_part->assign(std::move(parts), /*patch_parts_=*/ {});
 
     return SelectPartsDecision::SELECTED;
 }
@@ -657,11 +663,11 @@ MergeTreeData::DataPartsVector MergeTreeDataMergerMutator::selectAllPartsFromPar
 {
     MergeTreeData::DataPartsVector parts_from_partition;
 
-    MergeTreeData::DataParts data_parts = data.getDataPartsForInternalUsage();
+    auto data_parts = data.getDataPartsVectorForInternalUsage({MergeTreeData::DataPartState::Active}, {MergeTreeData::DataPartKind::Regular, MergeTreeData::DataPartKind::Patch});
 
     for (const auto & current_part : data_parts)
     {
-        if (current_part->info.partition_id != partition_id)
+        if (current_part->info.getPartitionId() != partition_id)
             continue;
 
         parts_from_partition.push_back(current_part);
@@ -673,7 +679,7 @@ MergeTreeData::DataPartsVector MergeTreeDataMergerMutator::selectAllPartsFromPar
 /// parts should be sorted.
 MergeTaskPtr MergeTreeDataMergerMutator::mergePartsToTemporaryPart(
     FutureMergedMutatedPartPtr future_part,
-    const StorageMetadataPtr & metadata_snapshot,
+    StorageMetadataPtr metadata_snapshot,
     MergeList::Entry * merge_entry,
     std::unique_ptr<MergeListElement> projection_merge_list_element,
     TableLockHolder,
@@ -683,15 +689,21 @@ MergeTaskPtr MergeTreeDataMergerMutator::mergePartsToTemporaryPart(
     bool deduplicate,
     const Names & deduplicate_by_columns,
     bool cleanup,
-    const MergeTreeData::MergingParams & merging_params,
-    const MergeTreeTransactionPtr & txn,
+    MergeTreeData::MergingParams merging_params,
+    MergeTreeTransactionPtr txn,
     bool need_prefix,
     IMergeTreeDataPart * parent_part,
     const String & suffix)
 {
+    if (future_part->isResultPatch())
+    {
+        merging_params = MergeTreeData::getMergingParamsForPatchParts();
+        metadata_snapshot = future_part->parts.front()->getMetadataSnapshot();
+    }
+
     return std::make_shared<MergeTask>(
-        future_part,
-        const_cast<StorageMetadataPtr &>(metadata_snapshot),
+        std::move(future_part),
+        std::move(metadata_snapshot),
         merge_entry,
         std::move(projection_merge_list_element),
         time_of_merge,
@@ -700,11 +712,11 @@ MergeTaskPtr MergeTreeDataMergerMutator::mergePartsToTemporaryPart(
         deduplicate,
         deduplicate_by_columns,
         cleanup,
-        merging_params,
+        std::move(merging_params),
         need_prefix,
         parent_part,
         suffix,
-        txn,
+        std::move(txn),
         &data,
         this,
         &merges_blocker,
@@ -856,6 +868,21 @@ size_t MergeTreeDataMergerMutator::estimateNeededDiskSpace(const MergeTreeData::
     }
 
     return static_cast<size_t>(res * DISK_USAGE_COEFFICIENT_TO_RESERVE);
+}
+
+std::optional<MergeTreeDataPartsVector> MergeTreeDataMergerMutator::findPartsInMemory(const MergeTreeData & data, const IMergeSelector::PartsRange & range, const MergeTreeData::DataPartStates & lookup_statuses)
+{
+    MergeTreeDataPartsVector data_parts;
+
+    for (const auto & properties : range)
+    {
+        if (auto part = data.getPartIfExists(properties.info, lookup_statuses))
+            data_parts.push_back(std::move(part));
+        else
+            return std::nullopt;
+    }
+
+    return data_parts;
 }
 
 }

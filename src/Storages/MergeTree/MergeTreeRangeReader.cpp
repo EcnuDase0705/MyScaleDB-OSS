@@ -12,7 +12,6 @@
 #include <base/range.h>
 #include <Interpreters/castColumn.h>
 #include <DataTypes/DataTypeNothing.h>
-#include <bit>
 #include <boost/algorithm/string/replace.hpp>
 
 #ifdef __SSE2__
@@ -30,18 +29,18 @@
 
 namespace ProfileEvents
 {
-extern const Event RowsReadByMainReader;
-extern const Event RowsReadByPrewhereReaders;
+    extern const Event RowsReadByMainReader;
+    extern const Event RowsReadByPrewhereReaders;
 }
 
 namespace DB
 {
+
 namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
     extern const int BAD_ARGUMENTS;
 }
-
 
 static void filterColumns(Columns & columns, const IColumn::Filter & filter, size_t filter_bytes)
 {
@@ -64,7 +63,7 @@ static void filterColumns(Columns & columns, const IColumn::Filter & filter, siz
     }
 }
 
-static void filterColumns(Columns & columns, const FilterWithCachedCount & filter)
+void MergeTreeRangeReader::filterColumns(Columns & columns, const FilterWithCachedCount & filter)
 {
     if (filter.alwaysTrue())
         return;
@@ -78,9 +77,19 @@ static void filterColumns(Columns & columns, const FilterWithCachedCount & filte
         return;
     }
 
-    filterColumns(columns, filter.getData(), filter.countBytesInFilter());
+    DB::filterColumns(columns, filter.getData(), filter.countBytesInFilter());
 }
 
+void MergeTreeRangeReader::filterBlock(Block & block, const FilterWithCachedCount & filter)
+{
+    auto columns = block.getColumns();
+    filterColumns(columns, filter);
+
+    if (!columns.empty())
+        block.setColumns(columns);
+    else
+        block.clear();
+}
 
 size_t MergeTreeRangeReader::ReadResult::getLastMark(const MergeTreeRangeReader::ReadResult::RangesInfo & ranges)
 {
@@ -189,7 +198,6 @@ size_t MergeTreeRangeReader::DelayedStream::finalize(Columns & columns)
 
     return readRows(columns, rows_to_read);
 }
-
 
 MergeTreeRangeReader::Stream::Stream(
         size_t from_mark, size_t to_mark, size_t current_task_last_mark, IMergeTreeReader * merge_tree_reader_)
@@ -340,6 +348,7 @@ void MergeTreeRangeReader::ReadResult::clear()
     num_rows = 0;
     columns.clear();
     additional_columns.clear();
+    columns_for_patches.clear();
 }
 
 void MergeTreeRangeReader::ReadResult::shrink(Columns & old_columns, const NumRows & rows_per_granule_previous) const
@@ -369,6 +378,13 @@ void MergeTreeRangeReader::ReadResult::shrink(Columns & old_columns, const NumRo
     }
 }
 
+void MergeTreeRangeReader::ReadResult::shrink(Block & old_block, const NumRows & rows_per_granule_previous) const
+{
+    auto old_columns = old_block.getColumns();
+    shrink(old_columns, rows_per_granule_previous);
+    old_block.setColumns(old_columns);
+}
+
 /// The main invariant of the data in the read result is that the number of rows is
 /// either equal to total_rows_per_granule (if filter has not been applied) or to the number of
 /// 1s in the filter (if filter has been applied).
@@ -391,6 +407,12 @@ void MergeTreeRangeReader::ReadResult::checkInternalConsistency() const
         throw Exception(ErrorCodes::LOGICAL_ERROR,
             "Number of rows in additional columns {} is not equal to number of rows in result columns {}",
             additional_columns.rows(), num_rows);
+
+    /// Check that columns for patches have the same number of rows as the main columns.
+    if (columns_for_patches && columns_for_patches.rows() != num_rows)
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "Number of rows in columns for patches {} is not equal to number of rows in result columns {}",
+            columns_for_patches.rows(), num_rows);
 
     for (const auto & column : columns)
     {
@@ -428,17 +450,9 @@ std::string MergeTreeRangeReader::ReadResult::dumpInfo() const
     {
         out << ", additional_columns: " << additional_columns.dumpStructure();
     }
-    return out.str();
-}
-
-static std::string dumpNames(const NamesAndTypesList & columns)
-{
-    WriteBufferFromOwnString out;
-    for (auto it = columns.begin(); it != columns.end(); ++it)
+    if (columns_for_patches)
     {
-        if (it != columns.begin())
-            out << ", ";
-        out << it->name;
+        out << ", columns_for_patches: " << columns_for_patches.dumpStructure();
     }
     return out.str();
 }
@@ -479,15 +493,9 @@ void MergeTreeRangeReader::ReadResult::applyFilter(const FilterWithCachedCount &
     LOG_TEST(log, "ReadResult::applyFilter() num_rows before: {}", num_rows);
 
     filterColumns(columns, filter);
-
-    {
-        auto tmp_columns = additional_columns.getColumns();
-        filterColumns(tmp_columns, filter);
-        if (!tmp_columns.empty())
-            additional_columns.setColumns(tmp_columns);
-        else
-            additional_columns.clear();
-    }
+    filterBlock(additional_columns, filter);
+    filterBlock(columns_for_patches, filter);
+    filterBlock(patch_versions_block, filter);
 
     num_rows = filter.countBytesInFilter();
 
@@ -568,9 +576,9 @@ void MergeTreeRangeReader::ReadResult::optimize(const FilterWithCachedCount & cu
 
             /// If all zeros are in granule tails, we can use shrink to filter out rows.
             shrink(columns, rows_per_granule_previous); /// shrink acts as filtering in such case
-            auto c = additional_columns.getColumns();
-            shrink(c, rows_per_granule_previous);
-            additional_columns.setColumns(c);
+            shrink(additional_columns, rows_per_granule_previous);
+            shrink(columns_for_patches, rows_per_granule_previous);
+            shrink(patch_versions_block, rows_per_granule_previous);
 
             num_rows = total_rows_per_granule;
 
@@ -832,20 +840,15 @@ void MergeTreeRangeReader::ReadResult::addReadRangeInfo(size_t start_row_, size_
 
 MergeTreeRangeReader::MergeTreeRangeReader(
     IMergeTreeReader * merge_tree_reader_,
-    MergeTreeRangeReader * prev_reader_,
+    Block prev_reader_header_,
     const PrewhereExprStep * prewhere_info_,
-    bool last_reader_in_chain_,
     bool main_reader_)
     : merge_tree_reader(merge_tree_reader_)
     , index_granularity(&(merge_tree_reader->data_part_info_for_read->getIndexGranularity()))
-    , prev_reader(prev_reader_)
     , prewhere_info(prewhere_info_)
-    , last_reader_in_chain(last_reader_in_chain_)
     , main_reader(main_reader_)
-    , is_initialized(true)
 {
-    if (prev_reader)
-        result_sample_block = prev_reader->getSampleBlock();
+    result_sample_block = std::move(prev_reader_header_);
 
     for (const auto & name_and_type : merge_tree_reader->getColumns())
     {
@@ -864,21 +867,13 @@ MergeTreeRangeReader::MergeTreeRangeReader(
     }
 }
 
-bool MergeTreeRangeReader::isReadingFinished() const
-{
-    return prev_reader ? prev_reader->isReadingFinished() : stream.isFinished();
-}
-
 size_t MergeTreeRangeReader::numReadRowsInCurrentGranule() const
 {
-    return prev_reader ? prev_reader->numReadRowsInCurrentGranule() : stream.numReadRowsInCurrentGranule();
+    return stream.numReadRowsInCurrentGranule();
 }
 
 size_t MergeTreeRangeReader::numPendingRowsInCurrentGranule() const
 {
-    if (prev_reader)
-        return prev_reader->numPendingRowsInCurrentGranule();
-
     auto pending_rows = stream.numPendingRowsInCurrentGranule();
 
     if (pending_rows)
@@ -886,7 +881,6 @@ size_t MergeTreeRangeReader::numPendingRowsInCurrentGranule() const
 
     return numRowsInCurrentGranule();
 }
-
 
 size_t MergeTreeRangeReader::numRowsInCurrentGranule() const
 {
@@ -945,16 +939,15 @@ size_t MergeTreeRangeReader::Stream::ceilRowsToCompleteGranules(size_t rows_num)
 
 bool MergeTreeRangeReader::isCurrentRangeFinished() const
 {
-    return prev_reader ? prev_reader->isCurrentRangeFinished() : stream.isFinished();
+    return stream.isFinished();
 }
-
 
 /// When executing ExpressionActions on an empty block, it is not possible to determine the number of rows
 /// in the block for the new columns so the result block will have 0 rows and it will not match the rest of
 /// the columns in the ReadResult.
 /// The dummy column is added to maintain the information about the number of rows in the block and to produce
 /// the result block with the correct number of rows.
-String addDummyColumnWithRowCount(Block & block, size_t num_rows)
+String MergeTreeRangeReader::addDummyColumnWithRowCount(Block & block, size_t num_rows)
 {
     bool has_columns = false;
     for (const auto & column : block)
@@ -980,149 +973,6 @@ String addDummyColumnWithRowCount(Block & block, size_t num_rows)
     return dummy_column.name;
 }
 
-
-MergeTreeRangeReader::ReadResult MergeTreeRangeReader::read(size_t max_rows, MarkRanges & ranges)
-{
-    if (max_rows == 0)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected at least 1 row to read, got 0.");
-
-    ReadResult read_result(log);
-
-    SCOPE_EXIT(
-        if (!std::uncaught_exceptions())
-            LOG_TEST(log, "read() returned {}, sample block {}",
-                read_result.dumpInfo(), this->result_sample_block.dumpNames());
-    );
-
-    if (prev_reader)
-    {
-        read_result = prev_reader->read(max_rows, ranges);
-
-        size_t num_read_rows;
-        Columns columns = continueReadingChain(read_result, num_read_rows);
-
-        /// Nothing to do. Return empty result.
-        if (read_result.num_rows == 0)
-            return read_result;
-
-        /// Calculate and update read bytes
-        size_t total_bytes = 0;
-        for (auto & column : columns)
-            if (column)
-                total_bytes += column->byteSize();
-
-        read_result.addNumBytesRead(total_bytes);
-
-        if (!columns.empty())
-        {
-            /// If all requested columns are absent in part num_read_rows will be 0.
-            /// In this case we need to use number of rows in the result to fill the default values and don't filter block.
-            if (num_read_rows == 0)
-                num_read_rows = read_result.num_rows;
-
-            merge_tree_reader->fillVirtualColumns(columns, num_read_rows);
-
-            /// fillMissingColumns() must be called after reading but befoe any filterings because
-            /// some columns (e.g. arrays) might be only partially filled and thus not be valid and
-            /// fillMissingColumns() fixes this.
-            bool should_evaluate_missing_defaults;
-            merge_tree_reader->fillMissingColumns(columns, should_evaluate_missing_defaults, num_read_rows);
-
-            if (read_result.total_rows_per_granule == num_read_rows && read_result.num_rows != num_read_rows)
-            {
-                /// We have filter applied from the previous step
-                /// So we need to apply it to the newly read rows
-                if (!read_result.final_filter.present() || read_result.final_filter.countBytesInFilter() != read_result.num_rows)
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Final filter is missing or has mistaching size, read_result: {}",
-                        read_result.dumpInfo());
-
-                filterColumns(columns, read_result.final_filter);
-            }
-
-            /// If columns not empty, then apply on-fly alter conversions if any required
-            if (!prewhere_info || prewhere_info->perform_alter_conversions)
-                merge_tree_reader->performRequiredConversions(columns);
-
-            /// If some columns absent in part, then evaluate default values
-            if (should_evaluate_missing_defaults)
-            {
-                Block additional_columns = prev_reader->getSampleBlock().cloneWithColumns(read_result.columns);
-                for (const auto & col : read_result.additional_columns)
-                    additional_columns.insert(col);
-
-                addDummyColumnWithRowCount(additional_columns, read_result.num_rows);
-                merge_tree_reader->evaluateMissingDefaults(additional_columns, columns);
-            }
-        }
-
-        read_result.columns.reserve(read_result.columns.size() + columns.size());
-        for (auto & column : columns)
-            read_result.columns.emplace_back(std::move(column));
-    }
-    else
-    {
-        read_result = startReadingChain(max_rows, ranges);
-        read_result.num_rows = read_result.numReadRows();
-
-        LOG_TEST(log, "First reader returned: {}, requested columns: {}",
-            read_result.dumpInfo(), dumpNames(merge_tree_reader->getColumns()));
-
-        if (read_result.num_rows == 0)
-            return read_result;
-
-        {
-            size_t columns_count = merge_tree_reader->getColumns().size();
-            Columns columns(read_result.columns.begin(), read_result.columns.begin() + columns_count);
-            merge_tree_reader->fillVirtualColumns(columns, read_result.num_rows);
-
-            bool should_evaluate_missing_defaults;
-            merge_tree_reader->fillMissingColumns(columns, should_evaluate_missing_defaults, read_result.num_rows);
-
-            /// If result not empty, then apply on-fly alter conversions if any required
-            if (!prewhere_info || prewhere_info->perform_alter_conversions)
-                merge_tree_reader->performRequiredConversions(columns);
-
-            /// If some columns absent in part, then evaluate default values
-            if (should_evaluate_missing_defaults)
-                merge_tree_reader->evaluateMissingDefaults({}, columns);
-
-            for (size_t i = 0; i < columns.size(); ++i)
-                read_result.columns[i] = std::move(columns[i]);
-        }
-
-        size_t total_bytes = 0;
-        for (auto & column : read_result.columns)
-            total_bytes += column->byteSize();
-
-        read_result.addNumBytesRead(total_bytes);
-    }
-
-    executePrewhereActionsAndFilterColumns(read_result);
-
-    read_result.checkInternalConsistency();
-
-    if (!read_result.can_return_prewhere_column_without_filtering && last_reader_in_chain)
-    {
-        if (!read_result.filterWasApplied())
-        {
-            /// TODO: another solution might be to set all 0s from final filter into the prewhere column and not filter all the columns here
-            /// but rely on filtering in WHERE.
-            read_result.applyFilter(read_result.final_filter);
-            read_result.checkInternalConsistency();
-        }
-
-        read_result.can_return_prewhere_column_without_filtering = true;
-    }
-
-    if (read_result.num_rows != 0 && read_result.columns.size() != getSampleBlock().columns())
-        throw Exception(
-            ErrorCodes::LOGICAL_ERROR,
-            "Number of columns in result doesn't match number of columns in sample block, read_result: {}, sample block: {}",
-            read_result.dumpInfo(), getSampleBlock().dumpStructure());
-
-    return read_result;
-}
-
 MergeTreeRangeReader::ReadResult MergeTreeRangeReader::startReadingChain(size_t max_rows, MarkRanges & ranges)
 {
     ReadResult result(log);
@@ -1135,6 +985,7 @@ MergeTreeRangeReader::ReadResult MergeTreeRangeReader::startReadingChain(size_t 
     /// end offsets to properly fill _part_offset column.
     UInt64 leading_begin_part_offset = 0;
     UInt64 leading_end_part_offset = 0;
+
     if (!stream.isFinished())
     {
         leading_begin_part_offset = stream.currentPartOffset();
@@ -1183,7 +1034,8 @@ MergeTreeRangeReader::ReadResult MergeTreeRangeReader::startReadingChain(size_t 
     if (!result.rows_per_granule.empty())
         result.adjustLastGranule();
 
-    fillVirtualColumns(result, leading_begin_part_offset, leading_end_part_offset);
+    fillVirtualColumns(result.columns, result, leading_begin_part_offset, leading_end_part_offset);
+    result.num_rows = result.numReadRows();
 
     ProfileEvents::increment(ProfileEvents::RowsReadByMainReader, main_reader * result.numReadRows());
     ProfileEvents::increment(ProfileEvents::RowsReadByPrewhereReaders, (!main_reader) * result.numReadRows());
@@ -1191,23 +1043,23 @@ MergeTreeRangeReader::ReadResult MergeTreeRangeReader::startReadingChain(size_t 
     return result;
 }
 
-void MergeTreeRangeReader::fillVirtualColumns(ReadResult & result, UInt64 leading_begin_part_offset, UInt64 leading_end_part_offset)
+void MergeTreeRangeReader::fillVirtualColumns(Columns & columns, ReadResult & result, UInt64 leading_begin_part_offset, UInt64 leading_end_part_offset)
 {
     ColumnPtr part_offset_column;
 
     auto add_offset_column = [&](const auto & column_name)
     {
         size_t pos = read_sample_block.getPositionByName(column_name);
-        chassert(pos < result.columns.size());
+        chassert(pos < columns.size());
 
         /// Column may be persisted in part.
-        if (result.columns[pos])
+        if (columns[pos])
             return;
 
         if (!part_offset_column)
             part_offset_column = createPartOffsetColumn(result, leading_begin_part_offset, leading_end_part_offset);
 
-        result.columns[pos] = part_offset_column;
+        columns[pos] = part_offset_column;
     };
 
     if (read_sample_block.has("_part_offset"))
@@ -1244,10 +1096,21 @@ ColumnPtr MergeTreeRangeReader::createPartOffsetColumn(ReadResult & result, UInt
             *pos++ = start_part_offset++;
     }
 
+    if (vec.empty())
+    {
+        result.min_part_offset = 0;
+        result.max_part_offset = 0;
+    }
+    else
+    {
+        result.min_part_offset = vec.front();
+        result.max_part_offset = vec.back();
+    }
+
     return column;
 }
 
-Columns MergeTreeRangeReader::continueReadingChain(const ReadResult & result, size_t & num_rows)
+Columns MergeTreeRangeReader::continueReadingChain(ReadResult & result, size_t & num_rows)
 {
     Columns columns;
     num_rows = 0;
@@ -1478,7 +1341,7 @@ static ColumnPtr combineFilters(ColumnPtr first, ColumnPtr second)
     return mut_first;
 }
 
-void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(ReadResult & result) const
+void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(ReadResult & result, const Block & previous_header, bool is_last_reader) const
 {
     result.checkInternalConsistency();
 
@@ -1498,13 +1361,10 @@ void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(ReadResult & r
     Block block;
     size_t pos = 0;
 
-    if (prev_reader)
+    for (const auto & column : previous_header)
     {
-        for (const auto & col : prev_reader->getSampleBlock())
-        {
-            block.insert({result.columns[pos], col.type, col.name});
-            ++pos;
-        }
+        block.insert({result.columns[pos], column.type, column.name});
+        ++pos;
     }
 
     for (auto name_and_type = header.begin(); name_and_type != header.end() && pos < result.columns.size(); ++pos, ++name_and_type)
@@ -1527,8 +1387,9 @@ void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(ReadResult & r
         }
 
         result.additional_columns.clear();
+
         /// Additional columns might only be needed if there are more steps in the chain.
-        if (!last_reader_in_chain)
+        if (!is_last_reader)
         {
             for (auto & col : additional_columns)
             {

@@ -9,6 +9,7 @@
 #include <Storages/MergeTree/StorageFromMergeTreeDataPart.h>
 #include <Storages/StorageMergeTree.h>
 #include <Storages/MergeTree/MergeTreeVirtualColumns.h>
+#include <Storages/MergeTree/PatchParts/PatchPartInfo.h>
 #include <Processors/Transforms/FilterTransform.h>
 #include <Processors/Transforms/ExpressionTransform.h>
 #include <Processors/Transforms/CreatingSetsTransform.h>
@@ -58,7 +59,6 @@ namespace ErrorCodes
     extern const int NO_SUCH_COLUMN_IN_TABLE;
     extern const int CANNOT_UPDATE_COLUMN;
     extern const int UNEXPECTED_EXPRESSION;
-    extern const int THERE_IS_NO_COLUMN;
     extern const int ILLEGAL_STATISTICS;
 }
 
@@ -170,6 +170,7 @@ ColumnDependencies getAllColumnDependencies(
 
 bool isStorageTouchedByMutations(
     MergeTreeData::DataPartPtr source_part,
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot,
     const StorageMetadataPtr & metadata_snapshot,
     const std::vector<MutationCommand> & commands,
     ContextPtr context)
@@ -177,14 +178,14 @@ bool isStorageTouchedByMutations(
     if (commands.empty())
         return false;
 
-    auto storage_from_part = std::make_shared<StorageFromMergeTreeDataPart>(source_part);
+    auto storage_from_part = std::make_shared<StorageFromMergeTreeDataPart>(source_part, mutations_snapshot);
     bool all_commands_can_be_skipped = true;
 
     for (const auto & command : commands)
     {
         if (command.type == MutationCommand::APPLY_DELETED_MASK)
         {
-            if (source_part->hasLightweightDelete())
+            if (storage_from_part->hasLightweightDeletedMask())
                 return true;
         }
         else
@@ -195,7 +196,7 @@ bool isStorageTouchedByMutations(
             if (command.partition)
             {
                 const String partition_id = storage_from_part->getPartitionIDFromQuery(command.partition, context);
-                if (partition_id == source_part->info.partition_id)
+                if (partition_id == source_part->info.getPartitionId())
                     all_commands_can_be_skipped = false;
             }
             else
@@ -279,35 +280,9 @@ ASTPtr getPartitionAndPredicateExpressionForMutationCommand(
         return command.predicate ? command.predicate->clone() : partition_predicate_as_ast_func;
 }
 
-
-MutationCommand createCommandToApplyDeletedMask(const MutationCommand & command)
-{
-    if (command.type != MutationCommand::APPLY_DELETED_MASK)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected APPLY_DELETED_MASK mutation command, got: {}", magic_enum::enum_name(command.type));
-
-    auto alter_command = std::make_shared<ASTAlterCommand>();
-    alter_command->type = ASTAlterCommand::DELETE;
-    alter_command->partition = alter_command->children.emplace_back(command.partition).get();
-
-    auto row_exists_predicate = makeASTFunction("equals",
-        std::make_shared<ASTIdentifier>(RowExistsColumn::name),
-        std::make_shared<ASTLiteral>(Field(0)));
-
-    if (command.predicate)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Mutation command APPLY DELETED MASK does not support WHERE clause");
-
-    alter_command->predicate = alter_command->children.emplace_back(std::move(row_exists_predicate)).get();
-
-    auto mutation_command = MutationCommand::parse(alter_command.get());
-    if (!mutation_command)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Failed to parse command {}. It's a bug", queryToString(alter_command));
-
-    return *mutation_command;
-}
-
-
 bool isStorageTouchedByLWDMutations(
     MergeTreeData::DataPartPtr source_part,
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot,
     const StorageMetadataPtr & metadata_snapshot,
     const std::vector<MutationCommand> & commands,
     ContextPtr context,
@@ -317,7 +292,7 @@ bool isStorageTouchedByLWDMutations(
     if (commands.empty())
         return false;
 
-    auto storage_from_part = std::make_shared<StorageFromMergeTreeDataPart>(source_part);
+    auto storage_from_part = std::make_shared<StorageFromMergeTreeDataPart>(source_part, mutations_snapshot);
 
     for (const MutationCommand & command : commands)
     {
@@ -375,17 +350,29 @@ MutationsInterpreter::Source::Source(StoragePtr storage_) : storage(std::move(st
 {
 }
 
-MutationsInterpreter::Source::Source(MergeTreeData & storage_, MergeTreeData::DataPartPtr source_part_)
-    : data(&storage_), part(std::move(source_part_))
+MutationsInterpreter::Source::Source(
+    MergeTreeData & storage_,
+    MergeTreeData::DataPartPtr source_part_,
+    AlterConversionsPtr alter_conversions_)
+    : data(&storage_)
+    , part(std::move(source_part_))
+    , alter_conversions(std::move(alter_conversions_))
 {
 }
 
-StorageSnapshotPtr MutationsInterpreter::Source::getStorageSnapshot(const StorageMetadataPtr & snapshot_, const ContextPtr & context_) const
+StorageSnapshotPtr MutationsInterpreter::Source::getStorageSnapshot(const StorageMetadataPtr & snapshot_, const ContextPtr & context_, bool with_data) const
 {
     if (const auto * merge_tree = getMergeTreeData())
-        return merge_tree->getStorageSnapshotWithoutData(snapshot_, context_);
+    {
+        return with_data
+            ? merge_tree->getStorageSnapshot(snapshot_, context_)
+            : merge_tree->getStorageSnapshotWithoutData(snapshot_, context_);
+    }
 
-    return storage->getStorageSnapshotWithoutData(snapshot_, context_);
+    chassert(storage);
+    return with_data
+        ? storage->getStorageSnapshot(snapshot_, context_)
+        : storage->getStorageSnapshotWithoutData(snapshot_, context_);
 }
 
 StoragePtr MutationsInterpreter::Source::getStorage() const
@@ -404,18 +391,17 @@ const MergeTreeData * MutationsInterpreter::Source::getMergeTreeData() const
     return dynamic_cast<const MergeTreeData *>(storage.get());
 }
 
+bool MutationsInterpreter::Source::isMutatingDataPart() const
+{
+    return part != nullptr;
+}
+
 bool MutationsInterpreter::Source::supportsLightweightDelete() const
 {
     if (part)
         return part->supportLightweightDeleteMutate();
 
     return storage->supportsLightweightDelete();
-}
-
-
-bool MutationsInterpreter::Source::hasLightweightDeleteMask() const
-{
-    return part && part->hasLightweightDelete();
 }
 
 bool MutationsInterpreter::Source::materializeTTLRecalculateOnly() const
@@ -464,28 +450,48 @@ MutationsInterpreter::MutationsInterpreter(
         getAvailableColumnsWithVirtuals(metadata_snapshot_, *storage_),
         std::move(context_), std::move(settings_))
 {
-    if (settings.can_execute && dynamic_cast<const MergeTreeData *>(source.getStorage().get()))
+    if (settings.can_execute && !settings.return_mutated_rows && dynamic_cast<const MergeTreeData *>(source.getStorage().get()))
     {
         throw Exception(
             ErrorCodes::LOGICAL_ERROR,
             "Cannot execute mutation for {}. Mutation should be applied to every part separately.",
             source.getStorage()->getName());
     }
+
+    prepare(!settings.can_execute);
 }
 
 MutationsInterpreter::MutationsInterpreter(
     MergeTreeData & storage_,
     MergeTreeData::DataPartPtr source_part_,
+    AlterConversionsPtr alter_conversions_,
     StorageMetadataPtr metadata_snapshot_,
     MutationCommands commands_,
     Names available_columns_,
     ContextPtr context_,
     Settings settings_)
     : MutationsInterpreter(
-        Source(storage_, std::move(source_part_)),
+        Source(storage_, source_part_, std::move(alter_conversions_)),
         std::move(metadata_snapshot_), std::move(commands_),
         std::move(available_columns_), std::move(context_), std::move(settings_))
 {
+    if (settings.max_threads != 1)
+    {
+        throw Exception(ErrorCodes::LOGICAL_ERROR,
+            "Mutation interpreter for single part must use 1 thread, got: {}", settings.max_threads);
+    }
+
+    const auto & part_columns = source_part_->getColumnsDescription();
+    auto persistent_virtuals = storage_.getVirtualsPtr()->getNamesAndTypesList(VirtualsKind::Persistent);
+    NameSet available_columns_set(available_columns.begin(), available_columns.end());
+
+    for (const auto & column : persistent_virtuals)
+    {
+        if (part_columns.has(column.name) && !available_columns_set.contains(column.name))
+            available_columns.push_back(column.name);
+    }
+
+    prepare(!settings.can_execute);
 }
 
 MutationsInterpreter::MutationsInterpreter(
@@ -510,8 +516,6 @@ MutationsInterpreter::MutationsInterpreter(
         LOG_DEBUG(logger, "Will use old analyzer to prepare mutation");
     }
     context = std::move(new_context);
-
-    prepare(!settings.can_execute);
 }
 
 static NameSet getKeyColumns(const MutationsInterpreter::Source & source, const StorageMetadataPtr & metadata_snapshot)
@@ -545,7 +549,7 @@ static void validateUpdateColumns(
     const std::unordered_map<String, Names> & column_to_affected_materialized,
     const ContextPtr & context)
 {
-    auto storage_snapshot = source.getStorageSnapshot(metadata_snapshot, context);
+    auto storage_snapshot = source.getStorageSnapshot(metadata_snapshot, context, false);
     NameSet key_columns = getKeyColumns(source, metadata_snapshot);
 
     const auto & storage_columns = storage_snapshot->metadata->getColumns();
@@ -647,31 +651,27 @@ void MutationsInterpreter::prepare(bool dry_run)
     auto all_columns = storage_snapshot->getColumnsByNames(options, available_columns);
     NameSet available_columns_set(available_columns.begin(), available_columns.end());
 
-    /// Add _row_exists column if it is physically present in the part
-    if (source.hasLightweightDeleteMask())
-    {
-        all_columns.emplace_back(RowExistsColumn::name, RowExistsColumn::type);
-        available_columns_set.insert(RowExistsColumn::name);
-    }
-
     NameSet updated_columns;
     bool materialize_ttl_recalculate_only = source.materializeTTLRecalculateOnly();
+    bool has_lightweight_delete_materialization = false;
 
-    for (auto & command : commands)
+    for (const auto & command : commands)
     {
-        if (command.type == MutationCommand::Type::APPLY_DELETED_MASK)
-            command = createCommandToApplyDeletedMask(command);
-
-        if (command.type == MutationCommand::Type::UPDATE
-            || command.type == MutationCommand::Type::DELETE
-            || command.type == MutationCommand::Type::LIGHTWEIGHT_DELETE)
+        if (command.type == MutationCommand::UPDATE
+            || command.type == MutationCommand::DELETE
+            || command.type == MutationCommand::LIGHTWEIGHT_DELETE)
             materialize_ttl_recalculate_only = false;
+
+        if (command.type == MutationCommand::APPLY_DELETED_MASK)
+            has_lightweight_delete_materialization = true;
 
         for (const auto & [name, _] : command.column_to_update_expression)
         {
-            if (!available_columns_set.contains(name) && name != RowExistsColumn::name)
-                throw Exception(ErrorCodes::THERE_IS_NO_COLUMN,
-                    "Column {} is updated but not requested to read", name);
+            if (name == RowExistsColumn::name)
+            {
+                if (available_columns_set.emplace(name).second)
+                    available_columns.push_back(name);
+            }
 
             updated_columns.insert(name);
         }
@@ -716,24 +716,59 @@ void MutationsInterpreter::prepare(bool dry_run)
     bool need_rebuild_projections = false;
     std::vector<String> read_columns;
 
+    if (has_lightweight_delete_materialization)
+    {
+        auto & stage = stages.emplace_back(context);
+        stage.affects_all_columns = true;
+
+        need_rebuild_indexes = true;
+        need_rebuild_projections = true;
+    }
+
+    if (settings.return_mutated_rows)
+    {
+        ASTs all_filters;
+        all_filters.reserve(commands.size());
+
+        for (const auto & command : commands)
+        {
+            using enum MutationCommand::Type;
+            if (command.type != UPDATE && command.type != DELETE && command.type != READ_COLUMN)
+            {
+                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                    "Cannot apply command {} while returning mutated rows", command.type);
+            }
+
+            if (auto filter = getPartitionAndPredicateExpressionForMutationCommand(command))
+                all_filters.push_back(std::move(filter));
+        }
+
+        ASTPtr filter;
+        if (all_filters.size() > 1)
+            filter = makeASTForLogicalOr(std::move(all_filters));
+        else
+            filter = std::move(all_filters.front());
+
+        auto & stage = stages.emplace_back(context);
+        stage.filters.push_back(std::move(filter));
+    }
+
     /// First, break a sequence of commands into stages.
     for (const auto & command : commands)
     {
-        // we can return deleted rows only if it's the only present command
-        assert(command.type == MutationCommand::DELETE || command.type == MutationCommand::UPDATE || !settings.return_mutated_rows);
-
         if (command.type == MutationCommand::DELETE)
         {
             mutation_kind.set(MutationKind::MUTATE_OTHER);
-            if (stages.empty() || !stages.back().column_to_updated.empty())
-                stages.emplace_back(context);
-
-            auto predicate = getPartitionAndPredicateExpressionForMutationCommand(command);
+            addStageIfNeeded(command.mutation_version, true);
+            stages.back().affects_all_columns = true;
 
             if (!settings.return_mutated_rows)
+            {
+                auto predicate = getPartitionAndPredicateExpressionForMutationCommand(command);
                 predicate = makeASTFunction("isZeroOrNull", predicate);
+                stages.back().filters.push_back(predicate);
+            }
 
-            stages.back().filters.push_back(predicate);
             /// ALTER DELETE can changes number of rows in the part, so we need to rebuild indexes and projection
             need_rebuild_indexes = true;
             need_rebuild_projections = true;
@@ -741,10 +776,7 @@ void MutationsInterpreter::prepare(bool dry_run)
         else if (command.type == MutationCommand::UPDATE)
         {
             mutation_kind.set(MutationKind::MUTATE_OTHER);
-            if (stages.empty() || !stages.back().column_to_updated.empty())
-                stages.emplace_back(context);
-            if (stages.size() == 1) /// First stage only supports filtering and can't update columns.
-                stages.emplace_back(context);
+            addStageIfNeeded(command.mutation_version, false);
 
             NameSet affected_materialized;
 
@@ -823,9 +855,6 @@ void MutationsInterpreter::prepare(bool dry_run)
                     type_literal);
 
                 stages.back().column_to_updated.emplace(column_name, updated_column);
-
-                if (condition && settings.return_mutated_rows)
-                    stages.back().filters.push_back(condition);
             }
 
             if (!affected_materialized.empty())
@@ -856,10 +885,7 @@ void MutationsInterpreter::prepare(bool dry_run)
         else if (command.type == MutationCommand::MATERIALIZE_COLUMN)
         {
             mutation_kind.set(MutationKind::MUTATE_OTHER);
-            if (stages.empty() || !stages.back().column_to_updated.empty())
-                stages.emplace_back(context);
-            if (stages.size() == 1) /// First stage only supports filtering and can't update columns.
-                stages.emplace_back(context);
+            addStageIfNeeded(command.mutation_version, false);
 
             const auto & column = columns_desc.get(command.column_name);
 
@@ -1011,17 +1037,20 @@ void MutationsInterpreter::prepare(bool dry_run)
 
             stages.back().filters.push_back(predicate);
         }
+        /// Lightweight mutations materialization is handled separately.
+        else if (command.type == MutationCommand::APPLY_DELETED_MASK || command.type == MutationCommand::APPLY_PATCHES)
+        {
+            continue;
+        }
         else
+        {
             throw Exception(ErrorCodes::UNKNOWN_MUTATION_COMMAND, "Unknown mutation command type: {}", DB::toString<int>(command.type));
+        }
     }
 
     if (!read_columns.empty())
     {
-        if (stages.empty() || !stages.back().column_to_updated.empty())
-            stages.emplace_back(context);
-        if (stages.size() == 1) /// First stage only supports filtering and can't update columns.
-            stages.emplace_back(context);
-
+        stages.emplace_back(context);
         for (auto & column_name : read_columns)
             stages.back().column_to_updated.emplace(column_name, std::make_shared<ASTIdentifier>(column_name));
     }
@@ -1043,14 +1072,9 @@ void MutationsInterpreter::prepare(bool dry_run)
 
         if (!changed_columns.empty())
         {
-            if (stages.empty() || !stages.back().column_to_updated.empty())
-                stages.emplace_back(context);
-            if (stages.size() == 1) /// First stage only supports filtering and can't update columns.
-                stages.emplace_back(context);
-
+            stages.emplace_back(context);
             for (const auto & column : changed_columns)
-                stages.back().column_to_updated.emplace(
-                    column, std::make_shared<ASTIdentifier>(column));
+                stages.back().column_to_updated.emplace(column, std::make_shared<ASTIdentifier>(column));
         }
 
         if (!unchanged_columns.empty())
@@ -1142,22 +1166,34 @@ void MutationsInterpreter::prepare(bool dry_run)
     prepareMutationStages(stages, dry_run);
 }
 
+void MutationsInterpreter::addStageIfNeeded(std::optional<UInt64> mutation_version, bool is_filter_stage)
+{
+    if (stages.empty() || !stages.back().column_to_updated.empty() || mutation_version != stages.back().mutation_version)
+    {
+        auto & stage = stages.emplace_back(context);
+        stage.mutation_version = mutation_version;
+    }
+
+    /// First stage only supports filtering and can't update columns.
+    if (stages.size() == 1 && !is_filter_stage)
+    {
+        auto & stage = stages.emplace_back(context);
+        stage.mutation_version = mutation_version;
+    }
+}
+
 void MutationsInterpreter::prepareMutationStages(std::vector<Stage> & prepared_stages, bool dry_run)
 {
-    auto storage_snapshot = source.getStorageSnapshot(metadata_snapshot, context);
+    auto storage_snapshot = source.getStorageSnapshot(metadata_snapshot, context, settings.can_execute);
     auto options = GetColumnsOptions(GetColumnsOptions::AllPhysical).withExtendedObjects().withVirtuals();
 
     auto all_columns = storage_snapshot->getColumnsByNames(options, available_columns);
-
-    /// Add _row_exists column if it is present in the part
-    if (source.hasLightweightDeleteMask() || deleted_mask_updated)
-        all_columns.emplace_back(RowExistsColumn::name, RowExistsColumn::type);
 
     bool has_filters = false;
     /// Next, for each stage calculate columns changed by this and previous stages.
     for (size_t i = 0; i < prepared_stages.size(); ++i)
     {
-        if (settings.return_all_columns || (!prepared_stages[i].filters.empty() && !from_optimized_lwd))
+        if (settings.return_all_columns || (prepared_stages[i].affects_all_columns && !from_optimized_lwd))
         {
             for (const auto & column : all_columns)
             {
@@ -1189,6 +1225,21 @@ void MutationsInterpreter::prepareMutationStages(std::vector<Stage> & prepared_s
             /// Add _row_exists column to output columns
             if (from_optimized_lwd)
                 prepared_stages[i].output_columns.insert(RowExistsColumn::name);
+        }
+    }
+
+    auto storage_columns = metadata_snapshot->getColumns().getNamesOfPhysical();
+
+    /// Add persistent virtual columns if the whole part is rewritten,
+    /// because we should preserve them in parts after mutation.
+    if (source.isMutatingDataPart() && prepared_stages.back().isAffectingAllColumns(storage_columns))
+    {
+        for (const auto & column_name : available_columns)
+        {
+            if (column_name == RowExistsColumn::name && has_filters && !deleted_mask_updated)
+                continue;
+
+            prepared_stages.back().output_columns.insert(column_name);
         }
     }
 
@@ -1284,14 +1335,13 @@ void MutationsInterpreter::Source::read(
     QueryPlan & plan,
     const StorageMetadataPtr & snapshot_,
     const ContextPtr & context_,
-    bool apply_deleted_mask_,
     bool from_optimized_lwd_,
-    bool can_execute_) const
+    const Settings & mutation_settings) const
 {
     auto required_columns = first_stage.expressions_chain.steps.front()->getRequiredColumns().getNames();
-    auto storage_snapshot = getStorageSnapshot(snapshot_, context_);
+    auto storage_snapshot = getStorageSnapshot(snapshot_, context_, mutation_settings.can_execute);
 
-    if (!can_execute_)
+    if (!mutation_settings.can_execute)
     {
         auto header = storage_snapshot->getSampleBlockForColumns(required_columns);
         auto callback = []()
@@ -1325,8 +1375,8 @@ void MutationsInterpreter::Source::read(
         createReadFromPartStep(
             MergeTreeSequentialSourceType::Mutation,
             plan, *data, storage_snapshot,
-            part, required_columns,
-            apply_deleted_mask_, from_optimized_lwd_, std::move(filter), context_,
+            part, alter_conversions, required_columns,
+            mutation_settings.apply_deleted_mask, from_optimized_lwd_, std::move(filter), context_,
             getLogger("MutationsInterpreter"));
     }
     else
@@ -1362,8 +1412,7 @@ void MutationsInterpreter::Source::read(
         query_info.query = std::move(select);
 
         size_t max_block_size = context_->getSettingsRef().max_block_size;
-        size_t max_streams = 1;
-        storage->read(plan, required_columns, storage_snapshot, query_info, context_, QueryProcessingStage::FetchColumns, max_block_size, max_streams);
+        storage->read(plan, required_columns, storage_snapshot, query_info, context_, QueryProcessingStage::FetchColumns, max_block_size, mutation_settings.max_threads);
 
         if (!plan.isInitialized())
         {
@@ -1381,7 +1430,7 @@ void MutationsInterpreter::initQueryPlan(Stage & first_stage, QueryPlan & plan)
     // TODO(serxa): Enable concurrency control for mutation queries and mutations. This should be done after CPU scheduler introduction.
     plan.setConcurrencyControl(false);
 
-    source.read(first_stage, plan, metadata_snapshot, context, settings.apply_deleted_mask, from_optimized_lwd, settings.can_execute);
+    source.read(first_stage, plan, metadata_snapshot, context, from_optimized_lwd, settings);
     addCreatingSetsStep(plan, first_stage.analyzer->getPreparedSets(), context);
 }
 
@@ -1451,7 +1500,7 @@ void MutationsInterpreter::validate()
         }
     }
 
-    const auto & storage_columns = source.getStorageSnapshot(metadata_snapshot, context)->metadata->getColumns();
+    const auto & storage_columns = source.getStorageSnapshot(metadata_snapshot, context, false)->metadata->getColumns();
     for (const auto & command : commands)
     {
         for (const auto & [column_name, _] : command.column_to_update_expression)
@@ -1497,6 +1546,25 @@ QueryPipelineBuilder MutationsInterpreter::execute()
     return builder;
 }
 
+std::vector<MutationActions> MutationsInterpreter::getMutationActions() const
+{
+    std::vector<MutationActions> result;
+    for (const auto & stage : stages)
+    {
+        for (size_t i = 0; i < stage.expressions_chain.steps.size(); ++i)
+        {
+            const auto & step = stage.expressions_chain.steps[i];
+            bool project_input = step->actions()->project_input;
+            if (i < stage.filter_column_names.size())
+                result.push_back({step->actions()->dag.clone(), stage.filter_column_names[i], project_input, stage.mutation_version});
+            else
+                result.push_back({step->actions()->dag.clone(), "", project_input, stage.mutation_version});
+        }
+    }
+
+    return result;
+}
+
 Block MutationsInterpreter::getUpdatedHeader() const
 {
     // If it's an index/projection materialization, we don't write any data columns, thus empty header is used
@@ -1538,7 +1606,10 @@ ASTPtr MutationsInterpreter::getPartitionAndPredicateExpressionForMutationComman
 
 bool MutationsInterpreter::Stage::isAffectingAllColumns(const Names & storage_columns) const
 {
-    /// is subset
+    if (affects_all_columns)
+        return true;
+
+    /// Is subset
     for (const auto & storage_column : storage_columns)
         if (!output_columns.contains(storage_column))
             return false;

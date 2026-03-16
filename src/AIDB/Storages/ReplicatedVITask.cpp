@@ -22,7 +22,6 @@ namespace DB
 using namespace AIDB;
 namespace ErrorCodes
 {
-    extern const int LOGICAL_ERROR;
     extern const int NOT_FOUND_EXPECTED_DATA_PART;
     extern const int VECTOR_INDEX_ALREADY_EXISTS;
 }

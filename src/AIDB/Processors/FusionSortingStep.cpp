@@ -35,11 +35,6 @@ extern const Metric TemporaryFilesForSort;
 namespace DB
 {
 
-namespace ErrorCodes
-{
-    extern const int LOGICAL_ERROR;
-}
-
 static ITransformingStep::Traits getTraits(size_t limit)
 {
     return ITransformingStep::Traits{

@@ -170,7 +170,7 @@ elseif (ARCH_AMD64)
     endif ()
 
     if (ENABLE_AVX512)
-        set (COMPILER_FLAGS "${COMPILER_FLAGS} -mavx512f -mavx512bw -mavx512vl")
+        set (COMPILER_FLAGS "${COMPILER_FLAGS} -mavx512f -mavx512bw -mavx512vl -mavx512dq")
         if (ENABLE_AVX512_VBMI)
             set (COMPILER_FLAGS "${COMPILER_FLAGS} -mavx512vbmi")
         endif ()

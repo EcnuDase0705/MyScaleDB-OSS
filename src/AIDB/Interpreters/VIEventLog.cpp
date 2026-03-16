@@ -189,7 +189,7 @@ void VIEventLog::addEventLog(
                         data_part->storage.getStorageID().table_name,
                         index_name,
                         data_part->name,
-                        data_part->info.partition_id,
+                        data_part->info.getPartitionId(),
                         event_type,
                         current_part_name.empty() ? data_part->name : current_part_name,
                         execution_status);

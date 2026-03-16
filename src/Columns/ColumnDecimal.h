@@ -147,6 +147,8 @@ public:
 
     ColumnPtr compress() const override;
 
+    void updateAt(const IColumn & src, size_t dst_pos, size_t src_pos) override;
+
     void insertValue(const T value) { data.push_back(value); }
     Container & getData() { return data; }
     const Container & getData() const { return data; }

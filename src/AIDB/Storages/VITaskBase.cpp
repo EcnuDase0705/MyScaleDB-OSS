@@ -17,6 +17,12 @@
 
 namespace DB
 {
+
+namespace ErrorCodes
+{
+    extern const int VECTOR_INDEX_INTERNAL_ERROR;
+}
+
 using namespace AIDB;
 VITaskBase::State VITaskBase::getNextState()
 {
@@ -135,7 +141,7 @@ bool VITaskBase::executeStep()
             return false;
         }
         case State::SUCCESS: {
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Do not call execute on previously succeeded task");
+            throw Exception(ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "Do not call execute on previously succeeded task");
         }
     }
 }

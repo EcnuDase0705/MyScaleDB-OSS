@@ -16,7 +16,7 @@ bool PartitionPruner::canBePruned(const IMergeTreeDataPart & part) const
     if (part.isEmpty())
         return true;
 
-    const auto & partition_id = part.info.partition_id;
+    const auto & partition_id = part.info.getPartitionId();
     bool is_valid = false;
 
     if (auto it = partition_filter_map.find(partition_id); it != partition_filter_map.end())
@@ -40,9 +40,8 @@ bool PartitionPruner::canBePruned(const IMergeTreeDataPart & part) const
 
         if (!is_valid)
         {
-            WriteBufferFromOwnString buf;
-            part.partition.serializeText(part.storage, buf, FormatSettings{});
-            LOG_TRACE(getLogger("PartitionPruner"), "Partition {} gets pruned", buf.str());
+            auto partition_str = part.partition.serializeToString(part.getMetadataSnapshot());
+            LOG_TRACE(getLogger("PartitionPruner"), "Partition {} gets pruned", partition_str);
         }
     }
 

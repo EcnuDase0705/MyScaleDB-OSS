@@ -13,13 +13,15 @@
  * limitations under the License.
  */
 
-#include <AggregateFunctions/parseAggregateFunctionParameters.h>
-#include <Parsers/ASTFunction.h>
+#include <AIDB/Common/VICommon.h>
 
 namespace DB
 {
-    String parseVectorScanParameters(const ASTFunction * node, ContextPtr context);
-    String parseVectorScanParameters(const ASTFunction * node, ContextPtr context, const String index_type, bool check_parameter);
-    String parseVectorScanParameters(const std::vector<String> & vector_scan_parameter, const String index_type, bool check_parameter);
-    String parseVectorScanParameters(const Array & parameters, const String index_type, bool check_parameter);
+
+// Parse and validate search parameters for vector scan
+AIDB::VIParameter parseVectorSearchParameters(const Array & parameters, const String & index_type, bool check_parameter);
+
+// Parse and validate build parameters for vector index
+AIDB::VIParameter parseVectorIndexBuildParameters(const FieldVector & parameters, const String & index_type, Search::DataType vector_search_type, int dim, bool check_parameter);
+
 }

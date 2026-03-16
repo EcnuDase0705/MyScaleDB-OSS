@@ -22,6 +22,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int DEADLOCK_AVOIDED;
+    extern const int INVALID_VECTOR_INDEX;
 }
 }
 
@@ -292,7 +293,7 @@ void SegmentsMgr::validateSegmentsInLock(const std::unique_lock<std::shared_mute
     for (auto [vi_name, segment] : segments)
     {
         if (!segment)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Vector index {} is nullptr", vi_name);
+            throw Exception(ErrorCodes::INVALID_VECTOR_INDEX, "Vector index {} is nullptr", vi_name);
         if (segment->validateSegments())
             continue;
         LOG_WARNING(log, "Vector index {} files are corrupted, remove all files", vi_name);

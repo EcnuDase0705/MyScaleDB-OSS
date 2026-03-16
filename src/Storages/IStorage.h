@@ -19,6 +19,7 @@
 #include <Common/RWLock.h>
 #include <Common/TypePromotion.h>
 
+#include <tl/expected.hpp>
 #include <optional>
 
 
@@ -262,6 +263,9 @@ public:
     /// Return true if storage can execute lightweight delete mutations.
     virtual bool supportsLightweightDelete() const { return false; }
 
+    /// Returns true if storage can execute lightweight update.
+    virtual tl::expected<void, PreformattedMessage> supportsLightweightUpdate() const;
+
     /// Return true if storage has any projection.
     virtual bool hasProjection() const { return false; }
 
@@ -271,6 +275,7 @@ public:
 
     /// Return true if the trivial count query could be optimized without reading the data at all
     /// in totalRows() or totalRowsByPartitionPredicate() methods or with optimized reading in read() method.
+    /// 'storage_snapshot' may be nullptr.
     virtual bool supportsTrivialCountOptimization(const StorageSnapshotPtr & /*storage_snapshot*/, ContextPtr /*query_context*/) const
     {
         return false;
@@ -535,6 +540,9 @@ public:
     {
         throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Method optimize is not supported by storage {}", getName());
     }
+
+    /// Executes update query. More lightweight than mutation.
+    virtual QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr context);
 
     /// Mutate the table contents
     virtual void mutate(const MutationCommands &, ContextPtr)

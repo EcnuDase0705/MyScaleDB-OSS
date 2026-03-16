@@ -12,7 +12,7 @@ namespace DB
 const String & getPartitionIdForPart(const ITTLMergeSelector::Part & part_info)
 {
     const MergeTreeData::DataPartPtr & part = part_info.getDataPartPtr();
-    return part->info.partition_id;
+    return part->info.getPartitionId();
 }
 
 

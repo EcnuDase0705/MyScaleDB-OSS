@@ -9,11 +9,14 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/FunctionNameNormalizer.h>
 #include <Interpreters/InterpreterAlterQuery.h>
+#include <Interpreters/InterpreterUpdateQuery.h>
 #include <Interpreters/MutationsInterpreter.h>
 #include <Parsers/parseQuery.h>
 #include <Parsers/formatAST.h>
 #include <Parsers/ParserAlterQuery.h>
+#include <Parsers/ParserUpdateQuery.h>
 #include <Parsers/ASTDeleteQuery.h>
+#include <Parsers/ASTUpdateQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/IStorage.h>
 #include <Storages/MutationCommands.h>
@@ -36,7 +39,6 @@ InterpreterDeleteQuery::InterpreterDeleteQuery(const ASTPtr & query_ptr_, Contex
 {
 }
 
-
 BlockIO InterpreterDeleteQuery::execute()
 {
     FunctionNameNormalizer::visit(query_ptr.get());
@@ -44,6 +46,7 @@ BlockIO InterpreterDeleteQuery::execute()
     auto table_id = getContext()->resolveStorageID(delete_query, Context::ResolveOrdinary);
 
     getContext()->checkAccess(AccessType::ALTER_DELETE, table_id);
+    const auto & settings = getContext()->getSettingsRef();
 
     query_ptr->as<ASTDeleteQuery &>().setDatabase(table_id.database_name);
 
@@ -69,13 +72,13 @@ BlockIO InterpreterDeleteQuery::execute()
 
     auto lightweightDelete = [&]()
     {
-        if (!getContext()->getSettingsRef().enable_lightweight_delete)
+        if (!settings.enable_lightweight_delete)
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                             "Lightweight delete mutate is disabled. "
                             "Set `enable_lightweight_delete` setting to enable it");
 
         /// Execute lightweight delete query as "LIGHTWEIGHT DELETE WHERE predicate"
-        if (getContext()->getSettingsRef().allow_experimental_optimized_lwd)
+        if (settings.allow_experimental_optimized_lwd)
         {
             /// Convert to MutationCommand
             MutationCommands mutation_commands;
@@ -91,8 +94,8 @@ BlockIO InterpreterDeleteQuery::execute()
             context->setSetting("mutations_sync", Field(context->getSettingsRef().lightweight_deletes_sync));
 
             table->checkMutationIsPossible(mutation_commands, context->getSettingsRef());
-            MutationsInterpreter::Settings settings(false);
-            MutationsInterpreter(table, metadata_snapshot, mutation_commands, context, settings).validate();
+            MutationsInterpreter::Settings mutation_settings(false);
+            MutationsInterpreter(table, metadata_snapshot, mutation_commands, context, mutation_settings).validate();
             table->mutate(mutation_commands, context);
             return BlockIO();
         }
@@ -130,15 +133,76 @@ BlockIO InterpreterDeleteQuery::execute()
 
         mutation_commands.emplace_back(mut_command);
 
-        table->checkMutationIsPossible(mutation_commands, getContext()->getSettingsRef());
-        MutationsInterpreter::Settings settings(false);
-        MutationsInterpreter(table, metadata_snapshot, mutation_commands, getContext(), settings).validate();
+        table->checkMutationIsPossible(mutation_commands, settings);
+        MutationsInterpreter::Settings mutation_settings(false);
+        MutationsInterpreter(table, metadata_snapshot, mutation_commands, getContext(), mutation_settings).validate();
         table->mutate(mutation_commands, getContext());
         return {};
     }
-    else if (table->supportsLightweightDelete())
+
+    if (table->supportsLightweightDelete())
     {
-        return lightweightDelete();
+        if (!settings.enable_lightweight_delete)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "Lightweight delete mutate is disabled. Set `enable_lightweight_delete` setting to enable it");
+
+        if (metadata_snapshot->hasProjections())
+        {
+            if (settings.lightweight_mutation_projection_mode == LightweightMutationProjectionMode::THROW)
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "DELETE query is not allowed for table {} because as it has projections and setting "
+                    "lightweight_mutation_projection_mode is set to THROW. "
+                    "User should change lightweight_mutation_projection_mode OR "
+                    "drop all the projections manually before running the query",
+                    table_id.getFullTableName());
+        }
+
+        using enum LightweightDeleteMode;
+        auto lightweight_delete_mode = settings.lightweight_delete_mode;
+
+        auto supports_lightweight_update = [&] -> tl::expected<void, PreformattedMessage>
+        {
+            if (!settings.allow_experimental_lightweight_update)
+                return tl::unexpected(PreformattedMessage::create("Lightweight updates are not allowed. Set 'allow_experimental_lightweight_update = 1' to allow them"));
+
+            return table->supportsLightweightUpdate();
+        }();
+
+        if (!supports_lightweight_update && lightweight_delete_mode == LIGHTWEIGHT_UPDATE_FORCE)
+        {
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                "Setting lightweight_delete_mode='{}' but cannot execute query '{}' using a lightweight update. {}",
+                lightweight_delete_mode.toString(), query_ptr->formatForErrorMessage(), supports_lightweight_update.error().text);
+        }
+        else if (supports_lightweight_update && lightweight_delete_mode != ALTER_UPDATE)
+        {
+            /// Build "UPDATE <table> [ON CLUSTER <cluster>] SET _row_exists = 0 [IN PARTITION <partition_id>] WHERE <predicate>" query
+            static constexpr auto update_query_template = "UPDATE {}{} SET `_row_exists` = 0{} WHERE {}";
+
+            String update_query = fmt::format(
+                update_query_template,
+                table->getStorageID().getFullTableName(),
+                delete_query.cluster.empty() ? "" : " ON CLUSTER " + backQuoteIfNeed(delete_query.cluster),
+                delete_query.partition ? " IN PARTITION " + delete_query.partition->formatForErrorMessage() : "",
+                delete_query.predicate->formatForErrorMessage());
+
+            ParserUpdateQuery parser;
+            ASTPtr update_ast = parseQuery(
+                parser,
+                update_query.data(),
+                update_query.data() + update_query.size(),
+                "UPDATE query",
+                0,
+                DBMS_DEFAULT_MAX_PARSER_DEPTH,
+                DBMS_DEFAULT_MAX_PARSER_BACKTRACKS);
+
+            InterpreterUpdateQuery update_interpreter(update_ast, getContext());
+            return update_interpreter.execute();
+        }
+        else
+        {
+            return lightweightDelete();
+        }
     }
     else
     {
@@ -198,10 +262,11 @@ BlockIO InterpreterDeleteQuery::execute()
 
 void registerInterpreterDeleteQuery(InterpreterFactory & factory)
 {
-    auto create_fn = [] (const InterpreterFactory::Arguments & args)
+    auto create_fn = [](const InterpreterFactory::Arguments & args)
     {
         return std::make_unique<InterpreterDeleteQuery>(args.query, args.context);
     };
+
     factory.registerInterpreter("InterpreterDeleteQuery", create_fn);
 }
 

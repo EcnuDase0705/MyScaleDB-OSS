@@ -351,6 +351,7 @@ bool tryBuildPrewhereSteps(PrewhereInfoPtr prewhere_info, const ExpressionAction
                     !all_output_names.contains(step.column_name) && node_to_step[step.column_name] <= step_index,
                 .need_filter = false,
                 .perform_alter_conversions = true,
+                .mutation_version = std::nullopt,
             };
 
             prewhere.steps.push_back(std::make_shared<PrewhereExprStep>(std::move(new_step)));

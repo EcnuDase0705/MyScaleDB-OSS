@@ -40,8 +40,8 @@ namespace ErrorCodes
     extern const int INCORRECT_DATA;
     extern const int INCORRECT_NUMBER_OF_COLUMNS;
     extern const int INCORRECT_QUERY;
-    extern const int LOGICAL_ERROR;
     extern const int BAD_ARGUMENTS;
+    extern const int NOT_IMPLEMENTED;
 }
 
 
@@ -54,7 +54,7 @@ MergeTreeIndexGranuleSparse::MergeTreeIndexGranuleSparse(
 void MergeTreeIndexGranuleSparse::serializeBinary(WriteBuffer & ostr) const
 {
     if (empty())
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Attempt to write empty sparse granule range {}.", backQuote(index_name));
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Attempt to write empty sparse granule range {}.", backQuote(index_name));
 
     const auto & size_type = std::make_shared<DataTypeUInt64>();
     auto size_serialization = size_type->getDefaultSerialization();
@@ -66,7 +66,7 @@ void MergeTreeIndexGranuleSparse::serializeBinary(WriteBuffer & ostr) const
 void MergeTreeIndexGranuleSparse::deserializeBinary(ReadBuffer & istr, MergeTreeIndexVersion version)
 {
     if (version != 1)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Unknown sparse index version {}.", version);
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Unknown sparse index version {}.", version);
 
     const auto & size_type = std::make_shared<DataTypeUInt64>();
     auto size_serialization = size_type->getDefaultSerialization();
@@ -124,7 +124,7 @@ void MergeTreeIndexAggregatorSparse::update(const Block & block, size_t * pos, s
     auto start_row_id = store->getNextRowId(rows_read);
 
     if (index_sample_block.columns() > 1)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "Only one column is supported");
+        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Only one column is supported");
 
     // Traverse all rows that need to be read vertically.
     // Horizontal processing for each row
@@ -157,10 +157,10 @@ void MergeTreeIndexAggregatorSparse::update(const Block & block, size_t * pos, s
 
                 const auto * dim_ids_ptr = typeid_cast<const ColumnVector<UInt32> *>(&column_tuple->getColumn(0));
                 if (!dim_ids_ptr)
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Only u32 types are allowed for the first element of the tuple.");
+                    throw Exception(ErrorCodes::ILLEGAL_COLUMN, "Only u32 types are allowed for the first element of the tuple.");
 
                 if (column_tuple->tupleSize() != 2)
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Each tuple in the array must contain exactly 2 elements.");
+                    throw Exception(ErrorCodes::ILLEGAL_COLUMN, "Each tuple in the array must contain exactly 2 elements.");
 
                 const auto * f32_value_ptr = typeid_cast<const ColumnVector<Float32> *>(&column_tuple->getColumn(1));
                 const auto * u8_value_ptr = typeid_cast<const ColumnVector<UInt8> *>(&column_tuple->getColumn(1));
@@ -168,11 +168,11 @@ void MergeTreeIndexAggregatorSparse::update(const Block & block, size_t * pos, s
                 std::uint8_t value_type = 0; // default 0 means f32.
                 if (!f32_value_ptr && !u8_value_ptr)
                 {
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Only u8 and f32 types are allowed for the second element of the tuple.");
+                    throw Exception(ErrorCodes::ILLEGAL_COLUMN, "Only u8 and f32 types are allowed for the second element of the tuple.");
                 }
                 else if (f32_value_ptr && u8_value_ptr)
                 {
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected error, can't convert to f32 and u8 the same time.");
+                    throw Exception(ErrorCodes::ILLEGAL_COLUMN, "Unexpected error, can't convert to f32 and u8 the same time.");
                 }
                 else if (u8_value_ptr)
                 {
@@ -204,14 +204,14 @@ void MergeTreeIndexAggregatorSparse::update(const Block & block, size_t * pos, s
             }
             else
             {
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Only support Map type");
+                throw Exception(ErrorCodes::ILLEGAL_COLUMN, "Only support Map type");
             }
         }
         granule->addRowIdRange(start_row_id + row_idx, static_cast<UInt64>(start_row_id + row_idx));
 
         if (sparse_vectors.size() != this->index_sample_block.getNames().size())
         {
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "columns indexed size should be same with sparse_vectors");
+            throw Exception(ErrorCodes::INCORRECT_NUMBER_OF_COLUMNS, "columns indexed size should be same with sparse_vectors");
         }
 
         bool status = this->store->indexSparseVector(start_row_id + row_idx, this->index_sample_block.getNames(), sparse_vectors);
@@ -230,12 +230,12 @@ void MergeTreeIndexAggregatorSparse::update(const Block & block, size_t * pos, s
 
 bool MergeTreeIndexConditionSparse::mayBeTrueOnGranule(MergeTreeIndexGranulePtr /* idx_granule */) const
 {
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "mayBeTrueOnGranule is not supported for Sparse skip indexes");
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "mayBeTrueOnGranule is not supported for Sparse skip indexes");
 }
 
 bool MergeTreeIndexConditionSparse::alwaysUnknownOrTrue() const
 {
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "alwaysUnknownOrTrue is not supported for Sparse skip indexes");
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "alwaysUnknownOrTrue is not supported for Sparse skip indexes");
 }
 
 
@@ -251,7 +251,7 @@ MergeTreeIndexAggregatorPtr MergeTreeIndexSparse::createIndexAggregatorForPart(S
 
 MergeTreeIndexAggregatorPtr MergeTreeIndexSparse::createIndexAggregator(const MergeTreeWriterSettings & /*settings*/) const
 {
-    throw Exception(ErrorCodes::LOGICAL_ERROR, "createIndexAggregator is not supported for Sparse skip indexes");
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "createIndexAggregator is not supported for Sparse skip indexes");
 }
 
 MergeTreeIndexConditionPtr MergeTreeIndexSparse::createIndexCondition(const SelectQueryInfo & /* query */, ContextPtr /* context */) const

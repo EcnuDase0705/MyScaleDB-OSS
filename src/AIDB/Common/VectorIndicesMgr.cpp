@@ -63,7 +63,6 @@ namespace ErrorCodes
 {
     extern const int MEMORY_LIMIT_EXCEEDED;
     extern const int BAD_ARGUMENTS;
-    extern const int LOGICAL_ERROR;
     extern const int ABORTED;
     extern const int INCORRECT_DATA;
     extern const int VECTOR_INDEX_BUILD_MEMORY_TOO_LARGE;
@@ -72,6 +71,7 @@ namespace ErrorCodes
     extern const int NOT_FOUND_EXPECTED_DATA_PART;
     extern const int NO_SUCH_DATA_PART;
     extern const int VECTOR_INDEX_ALREADY_EXISTS;
+    extern const int INVALID_VECTOR_INDEX;
 }
 
 void VectorIndicesMgr::initVectorIndexObject()
@@ -573,7 +573,7 @@ void VectorIndicesMgr::checkPartCanBuildVI(MergeTreeDataPartPtr data_part, const
 
     if (!data_part->segments_mgr->getSegment(vec_desc.name))
         throw Exception(
-            ErrorCodes::LOGICAL_ERROR, "Column index {} for part {} does not exits, it's a bug.", vec_desc.name, data_part->name);
+            ErrorCodes::INVALID_VECTOR_INDEX, "Column index {} for part {} does not exists, it's a bug.", vec_desc.name, data_part->name);
 
     /// If we already have this vector index in this part, we do not need to do anything.
     if (data_part->segments_mgr->getSegmentStatus(vec_desc.name) == AIDB::SegmentStatus::BUILT)

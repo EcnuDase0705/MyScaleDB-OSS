@@ -27,6 +27,12 @@ enum class DataType;
 
 namespace DB
 {
+
+namespace ErrorCodes
+{
+    extern const int UNSUPPORTED_METHOD;
+}
+
 struct StorageInMemoryMetadata;
 using StorageMetadataPtr = std::shared_ptr<const StorageInMemoryMetadata>;
 
@@ -61,7 +67,7 @@ inline String getSearchFuncName(HybridSearchFuncType type)
         case HybridSearchFuncType::SPARSE_SEARCH:
             return "sparse search";
         default:
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported hybrid search type: {}", type);
+            throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "Unsupported hybrid search type: {}", type);
     }
 }
 

@@ -74,7 +74,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int QUERY_WAS_CANCELLED;
-    extern const int LOGICAL_ERROR;
+    extern const int ILLEGAL_HYBRID_SEARCH;
 }
 
 [[maybe_unused]] static MergeTreeReaderSettings getMergeTreeReaderSettings(
@@ -220,7 +220,7 @@ void ReadWithHybridSearch::getStatisticForTextSearch()
 
 ReadWithHybridSearch::ReadWithHybridSearch(
     MergeTreeData::DataPartsVector parts_,
-    std::vector<AlterConversionsPtr> alter_conversions_,
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot_,
     Names all_column_names_,
     const MergeTreeData & data_,
     const SelectQueryInfo & query_info_,
@@ -228,13 +228,13 @@ ReadWithHybridSearch::ReadWithHybridSearch(
     ContextPtr context_,
     size_t max_block_size_,
     size_t num_streams_,
-    std::shared_ptr<PartitionIdToMaxBlock> max_block_numbers_to_read_,
+    PartitionIdToMaxBlockPtr max_block_numbers_to_read_,
     LoggerPtr log_,
     AnalysisResultPtr analyzed_result_ptr_,
     bool enable_parallel_reading)
     : ReadFromMergeTree(
         parts_,
-        alter_conversions_,
+        mutations_snapshot_,
         all_column_names_,
         data_,
         query_info_,
@@ -309,23 +309,34 @@ void ReadWithHybridSearch::initializePipeline(QueryPipelineBuilder & pipeline, c
 
     OpenTelemetry::SpanHolder span_skip_index("ReadWithHybridSearch getAnalysisResult()");
     /// Referenced from ReadFromMergeTree::initializePipeline(). Add logic for mark range optimization based on where conditions.
-    auto result = getAnalysisResult();
-    LOG_DEBUG(
-        log,
-        "Selected {}/{} parts by partition key, {} parts by primary key, {}/{} marks by primary key, {} marks to read from {} ranges",
-        result.parts_before_pk,
-        result.total_parts,
-        result.selected_parts,
-        result.selected_marks_pk,
-        result.total_marks_pk,
-        result.selected_marks,
-        result.selected_ranges);
+    ReadFromMergeTree::AnalysisResult result;
 
-    ProfileEvents::increment(ProfileEvents::SelectedParts, result.selected_parts);
-    ProfileEvents::increment(ProfileEvents::SelectedPartsTotal, result.total_parts);
-    ProfileEvents::increment(ProfileEvents::SelectedRanges, result.selected_ranges);
-    ProfileEvents::increment(ProfileEvents::SelectedMarks, result.selected_marks);
-    ProfileEvents::increment(ProfileEvents::SelectedMarksTotal, result.total_marks_pk);
+    if (query_info.filter_actions_dag)
+    {
+        result = getAnalysisResult();
+        LOG_DEBUG(
+            log,
+            "Selected {}/{} parts by partition key, {} parts by primary key, {}/{} marks by primary key, {} marks to read from {} ranges",
+            result.parts_before_pk,
+            result.total_parts,
+            result.selected_parts,
+            result.selected_marks_pk,
+            result.total_marks_pk,
+            result.selected_marks,
+            result.selected_ranges);
+
+        ProfileEvents::increment(ProfileEvents::SelectedParts, result.selected_parts);
+        ProfileEvents::increment(ProfileEvents::SelectedPartsTotal, result.total_parts);
+        ProfileEvents::increment(ProfileEvents::SelectedRanges, result.selected_ranges);
+        ProfileEvents::increment(ProfileEvents::SelectedMarks, result.selected_marks);
+        ProfileEvents::increment(ProfileEvents::SelectedMarksTotal, result.total_marks_pk);
+    }
+    else
+    {
+        result = getAnalysisResultForNoWhere();
+        LOG_DEBUG(log, "Selected {}/{} parts, {} marks to read from {} ranges",
+            result.selected_parts, result.total_parts, result.selected_marks, result.selected_ranges);
+    }
 
     auto query_id_holder = MergeTreeDataSelectExecutor::checkLimits(data, result, context);
 
@@ -433,6 +444,54 @@ void ReadWithHybridSearch::initializePipeline(QueryPipelineBuilder & pipeline, c
         pipeline.setQueryIdHolder(std::move(query_id_holder));
 }
 
+ReadFromMergeTree::AnalysisResult ReadWithHybridSearch::getAnalysisResultForNoWhere()
+{
+    if (analyzed_result_ptr)
+        return *analyzed_result_ptr;
+
+    /// Reference from ReadFromMergeTree::selectRangesToRead
+    AnalysisResult result;
+    size_t total_parts = prepared_parts.size();
+
+    result.total_parts = total_parts;
+    result.column_names_to_read = all_column_names;
+
+    /// If there are only virtual columns in the query, you must request at least one non-virtual one.
+    if (result.column_names_to_read.empty())
+    {
+        NamesAndTypesList available_real_columns = storage_snapshot->metadata->getColumns().getAllPhysical();
+        result.column_names_to_read.push_back(ExpressionActions::getSmallestColumn(available_real_columns).name);
+    }
+
+    result.parts_with_ranges.resize(total_parts);
+    for (size_t part_index = 0; part_index < prepared_parts.size(); ++part_index)
+    {
+        auto & part = prepared_parts[part_index];
+
+        RangesInDataPart ranges(part, part_index);
+
+        size_t marks_count = part->index_granularity.getMarksCount();
+        if (marks_count == 0)
+            continue;
+
+        if (part->index_granularity.hasFinalMark())
+            ranges.ranges.push_back(MarkRange(0, marks_count - 1));
+        else
+            ranges.ranges.push_back(MarkRange(0, marks_count));
+
+        result.parts_with_ranges[part_index] = std::move(ranges);
+
+        result.selected_marks += marks_count;
+        result.selected_rows += part->rows_count;
+    }
+
+    result.selected_parts = result.parts_with_ranges.size();
+    result.selected_ranges = result.selected_parts;
+
+    analyzed_result_ptr = std::make_shared<AnalysisResult>(std::move(result));
+    return *analyzed_result_ptr;
+}
+
 /// Reference from ReadFromMergeTree::spreadMarkRangesAmongStreams()
 Pipe ReadWithHybridSearch::createReadProcessorsAmongParts(
     RangesInDataParts && parts_with_ranges,
@@ -506,12 +565,13 @@ Pipe ReadWithHybridSearch::readFromParts(
     for (const auto & part_with_ranges : parts_with_ranges)
     {
         MergeTreeBaseSearchManagerPtr search_manager = nullptr;
-        search_manager = std::make_shared<MergeTreeVSManager>(getStorageMetadata(), query_info.vector_scan_info, context, false);
+        search_manager = std::make_shared<MergeTreeVSManager>(getStorageMetadata(), mutations_snapshot, query_info.vector_scan_info, context, false);
 
         auto algorithm = std::make_unique<MergeTreeSelectWithHybridSearchProcessor>(
             data,
             storage_snapshot,
             part_with_ranges,
+            mutations_snapshot,
             shared_virtual_fields,
             required_columns,
             use_uncompressed_cache,
@@ -550,6 +610,7 @@ ReadWithHybridSearch::HybridAnalysisResult ReadWithHybridSearch::selectTotalHybr
     /// Get vector scan, text search and sparse search result for all selected parts
     auto parts_with_search_result = MergeTreeSelectWithHybridSearchProcessor::selectPartsByIndexes(
         parts_with_ranges,
+        mutations_snapshot,
         metadata_snapshot,
         query_info,
         vec_support_two_stage_searches,
@@ -703,7 +764,7 @@ ReadWithHybridSearch::HybridAnalysisResult ReadWithHybridSearch::selectTotalHybr
                 parts_with_search_result, parts_with_ranges, hybrid_topk_results, context->getSettingsRef(), hybrid_log);
         }
         else
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Hybrid search needs two different search results, this may be a bug.");
+            throw Exception(ErrorCodes::ILLEGAL_HYBRID_SEARCH, "Hybrid search needs two different search results, this may be a bug.");
     }
     else if (text_search_info)
     {
@@ -842,6 +903,7 @@ void ReadWithHybridSearch::performFinal(
 
     auto pipe = createReadInOrderFromPartsSource(
         parts_for_final_ranges,
+        mutations_snapshot,
         column_names_to_read,
         storage_snapshot,
         data.getLogName(),
@@ -1068,6 +1130,7 @@ Pipe ReadWithHybridSearch::readFromParts(
             data,
             storage_snapshot,
             part_with_ranges,
+            mutations_snapshot,
             shared_virtual_fields,
             required_columns,
             use_uncompressed_cache,

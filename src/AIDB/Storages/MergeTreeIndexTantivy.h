@@ -29,6 +29,11 @@
 namespace DB
 {
 
+namespace ErrorCodes
+{
+    extern const int CUSTOM_SKIP_INDEX_SEARCH_INTERNAL_ERROR;
+}
+
 static inline constexpr auto TANTIVY_INDEX_NAME = "fts";
 
 template <typename RoaringType>
@@ -222,7 +227,7 @@ RoaringType MergeTreeConditionTantivy::calculateRowIdsRoaringTemplate(
 {
     std::shared_ptr<MergeTreeIndexGranuleTantivy> granule = std::dynamic_pointer_cast<MergeTreeIndexGranuleTantivy>(idx_granule);
     if (!granule)
-        throw Exception(ErrorCodes::LOGICAL_ERROR, "TantivyFilter index condition got a granule with the wrong type.");
+        throw Exception(ErrorCodes::CUSTOM_SKIP_INDEX_SEARCH_INTERNAL_ERROR, "TantivyFilter index condition got a granule with the wrong type.");
 
     try
     {
@@ -322,20 +327,17 @@ RoaringType MergeTreeConditionTantivy::calculateRowIdsRoaringTemplate(
                 rpn_stack.emplace_back(full);
             }
             else
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected function type in TantivyFilterCondition::RPNElement");
+                throw Exception(ErrorCodes::CUSTOM_SKIP_INDEX_SEARCH_INTERNAL_ERROR, "Unexpected function type in TantivyFilterCondition::RPNElement");
         }
 
         if (rpn_stack.size() != 1)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected stack size in TantivyFilterCondition::calculateRowIdsRoaringTemplate");
+            throw Exception(ErrorCodes::CUSTOM_SKIP_INDEX_SEARCH_INTERNAL_ERROR, "Unexpected stack size in TantivyFilterCondition::calculateRowIdsRoaringTemplate");
 
         return rpn_stack[0];
     }
     catch (const Exception & e)
     {
-        if (e.code() == ErrorCodes::LOGICAL_ERROR)
-            throw;
-        else
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "RPN Stack Error happend. {}", e.what());
+        throw Exception(ErrorCodes::CUSTOM_SKIP_INDEX_SEARCH_INTERNAL_ERROR, "RPN Stack Error happend. {}", e.what());
     }
 }
 

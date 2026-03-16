@@ -70,6 +70,7 @@ std::optional<Chunk> MergeTreeWithVectorScanSource::tryGenerate()
 
 Pipe createReadInOrderFromPartsSource(
     const RangesInDataParts & parts_with_ranges,
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot,
     Names columns_to_read,
     const StorageSnapshotPtr & storage_snapshot,
     String log_name,
@@ -97,6 +98,7 @@ Pipe createReadInOrderFromPartsSource(
         /*has_limit_below_one_block*/ false,
         MergeTreeReadType::Default,
         parts_with_ranges,
+        mutations_snapshot,
         VirtualFields{},
         storage_snapshot,
         prewhere_info,
@@ -125,6 +127,7 @@ Pipe createReadInOrderFromPartsSource(
 
 Pipe createReadFromPoolWithFilterFromPartSource(
     RangesInDataParts parts_with_ranges,
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot,
     Names columns_to_read,
     AIDB::VIBitmapPtr filter,
     const StorageSnapshotPtr & storage_snapshot,
@@ -153,6 +156,7 @@ Pipe createReadFromPoolWithFilterFromPartSource(
     MergeTreeReadPoolPtr pool;
     pool = std::make_shared<MergeTreeReadPool>(
         std::move(parts_with_ranges),
+        mutations_snapshot,
         VirtualFields{},
         storage_snapshot,
         prewhere_info,

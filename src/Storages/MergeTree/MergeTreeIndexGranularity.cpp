@@ -89,6 +89,13 @@ size_t MergeTreeIndexGranularity::getRowsCountInRanges(const MarkRanges & ranges
     return total;
 }
 
+size_t MergeTreeIndexGranularity::getMarksCountWithoutFinal() const
+{
+    size_t total = getMarksCount();
+    if (total == 0)
+        return total;
+    return total - hasFinalMark();
+}
 
 size_t MergeTreeIndexGranularity::countMarksForRows(size_t from_mark, size_t number_of_rows, size_t offset_in_rows, size_t min_marks_to_read) const
 {

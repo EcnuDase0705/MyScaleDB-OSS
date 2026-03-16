@@ -47,7 +47,9 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int INVALID_VECTOR_INDEX;
-    extern const int CORRUPTED_DATA;
+    extern const int ILLEGAL_COLUMN;
+    extern const int ILLEGAL_TYPE_OF_ARGUMENT;
+    extern const int UNEXPECTED_DATA_TYPE;
 }
 
 /// used to move vector indices files of one old data part
@@ -359,7 +361,7 @@ String getVectorIndexCachePrefix(
             / "";
     }
     else
-        throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Cannot get Vector Index Cache prefix!");
+        throw DB::Exception(DB::ErrorCodes::INVALID_VECTOR_INDEX, "Cannot get Vector Index Cache prefix!");
 }
 
 String generateUUIDv4() {
@@ -404,7 +406,7 @@ uint64_t getVectorDimension(const Search::DataType &search_type, const DB::Stora
 {
     std::optional<DB::NameAndTypePair> search_column_type = metadata.columns.getAllPhysical().tryGetByName(column_name);
     if (!search_column_type)
-        throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "vector search column name: {}, type is not exist", column_name);
+        throw DB::Exception(DB::ErrorCodes::ILLEGAL_COLUMN, "vector search column name: {}, type is not exist", column_name);
     uint64_t result_dim = 0;
     switch (search_type)
     {
@@ -412,7 +414,7 @@ uint64_t getVectorDimension(const Search::DataType &search_type, const DB::Stora
         {
             const DB::DataTypeArray *array_type = typeid_cast<const DB::DataTypeArray *>(search_column_type->type.get());
             if (!array_type)
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Vector search type is FloatVector for column {}, but datatype is not Array()", column_name);
+                throw DB::Exception(DB::ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT, "Vector search type is FloatVector for column {}, but datatype is not Array()", column_name);
             result_dim = metadata.getConstraints().getArrayLengthByColumnName(column_name).first;
             LOG_DEBUG(getLogger("VIUtils"), "vector search type: FloatVector, search column dim: {}", result_dim);
             break;
@@ -421,13 +423,13 @@ uint64_t getVectorDimension(const Search::DataType &search_type, const DB::Stora
         {
             const DB::DataTypeFixedString *fixed_string_type = typeid_cast<const DB::DataTypeFixedString *>(search_column_type->type.get());
             if (!fixed_string_type)
-                throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Vector search type is BinaryVector for column {}, but datatype is not FixedString", column_name);
+                throw DB::Exception(DB::ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT, "Vector search type is BinaryVector for column {}, but datatype is not FixedString", column_name);
             result_dim = static_cast<uint64_t>(fixed_string_type->getN() * 8);
             LOG_DEBUG(getLogger("VIUtils"), "vector search type: BinaryVector, search column dim: {}", result_dim);
             break;
         }
         default:
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Unsupported Vector search Type");
+            throw DB::Exception(DB::ErrorCodes::UNEXPECTED_DATA_TYPE, "Unsupported Vector search Type");
     }
     return result_dim;
 }
@@ -441,7 +443,7 @@ size_t getEachVectorBytes(const Search::DataType &search_type, const size_t dime
             // As for Binary Vector, each dimension is 1 bit
             return dimension / 8;
         default:
-            throw DB::Exception(DB::ErrorCodes::LOGICAL_ERROR, "Unsupported vector search type");
+            throw DB::Exception(DB::ErrorCodes::UNEXPECTED_DATA_TYPE, "Unsupported vector search type");
     }
 }
 

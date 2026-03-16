@@ -35,6 +35,10 @@ public:
     /// The ast for lightweight delete stored in MutationCommand
     ASTPtr convertToASTLWDeleteCommand() const;
 
+    /** Used in DELETE FROM queries.
+     *  The value or ID of the partition is stored here.
+     */
+    ASTPtr partition;
     ASTPtr predicate;
 
 protected:

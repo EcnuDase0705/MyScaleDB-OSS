@@ -29,7 +29,7 @@
 #include <AIDB/Utils/VSUtils.h>
 
 #include <AIDB/Common/VICommon.h>
-#include <AIDB/Interpreters/parseVSParameters.h>
+#include <AIDB/Interpreters/ParseVSParameters.h>
 
 #if USE_FTS_INDEX
 #   include <AIDB/Storages/MergeTreeIndexTantivy.h>
@@ -331,10 +331,11 @@ AIDB::VIMetric getVSMetric(MergeTreeData::DataPartPtr part, const VSDescription 
         /// Support multiple vector indices on a single vector column
         if (vi_desc.name == desc.search_index_name)
         {
-            if (vi_desc.parameters && vi_desc.parameters->has("metric_type"))
+            auto it = vi_desc.index_parameters.find("metric_type");
+            if (it != vi_desc.index_parameters.end())
             {
                 found = true;
-                metric_name = vi_desc.parameters->getValue<String>("metric_type");
+                metric_name = it->second;
             }
             break;
         }
@@ -363,8 +364,9 @@ String getMetricType(const StorageMetadataPtr & metadata_snapshot, Search::DataT
             if (vector_index_desc.name == vec_index_name)
             {
                 /// Get metric_type in index definition
-                if (vector_index_desc.parameters && vector_index_desc.parameters->has("metric_type"))
-                    metric_type = vector_index_desc.parameters->getValue<String>("metric_type");
+                auto it = vector_index_desc.index_parameters.find("metric_type");
+                if (it != vector_index_desc.index_parameters.end())
+                    metric_type = it->second;
 
                 break;
             }
@@ -695,21 +697,9 @@ void getAndCheckVectorScanInfoFromMetadata(
 
         /// Parameter check
         std::pair<String, bool> res = getVectorIndexTypeAndParameterCheck(metadata_snapshot, context, vector_scan_desc.search_column_name, vector_scan_desc.search_index_name);
-
-        /// parse vector scan's params, such as: top_k, n_probe ...
-        String param_str = parseVectorScanParameters(vector_scan_desc.parameters, Poco::toUpper(res.first), res.second);
-        if (!param_str.empty())
-        {
-            try
-            {
-                Poco::JSON::Parser json_parser;
-                vector_scan_desc.vector_parameters = json_parser.parse(param_str).extract<Poco::JSON::Object::Ptr>();
-            }
-            catch ([[maybe_unused]] const std::exception & e)
-            {
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "The input JSON's format is illegal");
-            }
-        }
+    
+        /// Parse vector scan parameters directly into VIParameter map
+        vector_scan_desc.search_parameters = parseVectorSearchParameters(vector_scan_desc.parameters, res.first, res.second);
 
         /// Pass the correct direction to vector_scan_desc according to metric_type
         String vector_scan_metric_type = getMetricType(metadata_snapshot, vector_scan_desc.vector_search_type, vector_scan_desc.search_index_name, context);

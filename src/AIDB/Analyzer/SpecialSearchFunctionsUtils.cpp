@@ -43,6 +43,7 @@ namespace ErrorCodes
     extern const int ILLEGAL_HYBRID_SEARCH;
     extern const int ILLEGAL_VECTOR_SCAN;
     extern const int SYNTAX_ERROR;
+    extern const int UNSUPPORTED_METHOD;
 }
 
 namespace
@@ -222,7 +223,7 @@ QueryTreeNodePtr getColumnSourceForSpecialSearchFunc(const QueryTreeNodePtr & no
         column_source_node_type != QueryTreeNodeType::QUERY &&
         column_source_node_type != QueryTreeNodeType::UNION &&
         column_source_node_type != QueryTreeNodeType::ARRAY_JOIN)
-        throw Exception(ErrorCodes::LOGICAL_ERROR,
+        throw Exception(ErrorCodes::UNSUPPORTED_METHOD,
             "Expected table, table function, array join, query or union column source. Actual {}",
             search_column_source_node->formatASTForErrorMessage());
 

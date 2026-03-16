@@ -20,6 +20,12 @@
 namespace DB
 {
 
+namespace ErrorCodes
+{
+    extern const int UNSUPPORTED_METHOD;
+    extern const int LOGICAL_ERROR;
+}
+
 /// TODO: remove duplicated code in
 void MergeTreeBaseSearchManager::mergeSearchResultImpl(
     Columns & pre_result,
@@ -247,7 +253,7 @@ ScoreWithPartIndexAndLabels MergeTreeBaseSearchManager::getTotalTopSearchResultI
                 search_result = mix_results_in_part.sparse_search_result;
                 break;
             default:
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported special search type to get total top-k result: {}", hybrid_search_type);
+                throw Exception(ErrorCodes::UNSUPPORTED_METHOD, "Unsupported special search type to get total top-k result: {}", hybrid_search_type);
         }
 
         const auto & part_index = mix_results_in_part.part_index;

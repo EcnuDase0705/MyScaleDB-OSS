@@ -83,6 +83,13 @@ void OwnSplitChannel::logSplit(const Poco::Message & msg)
     /// Log data to child channels
     for (auto & [name, channel] : channels)
     {
+        bool isAuditMsg = (msg.getSource() == "AUDIT");
+        bool isAuditLog = (name == "auditlog");
+
+        /// log audit data to audit channel only
+        if (isAuditMsg != isAuditLog)
+            continue;
+
         if (channel.second)
             channel.second->logExtended(msg_ext); // extended child
         else

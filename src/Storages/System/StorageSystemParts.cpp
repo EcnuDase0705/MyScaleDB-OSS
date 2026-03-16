@@ -145,11 +145,7 @@ void StorageSystemParts::processNextStorage(
 
         size_t src_index = 0, res_index = 0;
         if (columns_mask[src_index++])
-        {
-            WriteBufferFromOwnString out;
-            part->partition.serializeText(*info.data, out, format_settings);
-            columns[res_index++]->insert(out.str());
-        }
+            columns[res_index++]->insert(part->partition.serializeToString(part->getMetadataSnapshot()));
         if (columns_mask[src_index++])
             columns[res_index++]->insert(part->name);
         if (columns_mask[src_index++])
@@ -203,7 +199,7 @@ void StorageSystemParts::processNextStorage(
         if (columns_mask[src_index++])
             columns[res_index++]->insert(static_cast<UInt32>(min_max_time.second));
         if (columns_mask[src_index++])
-            columns[res_index++]->insert(part->info.partition_id);
+            columns[res_index++]->insert(part->info.getPartitionId());
         if (columns_mask[src_index++])
             columns[res_index++]->insert(part->info.min_block);
         if (columns_mask[src_index++])

@@ -16,6 +16,7 @@
 #pragma once
 #include <Storages/MergeTree/MergeTreeSelectProcessor.h>
 #include <Storages/MergeTree/MergeTreeReadTask.h>
+#include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/SelectQueryInfo.h>
 
 #include <Common/logger_useful.h>
@@ -43,6 +44,7 @@ public:
         const MergeTreeData & storage_,
         const StorageSnapshotPtr & storage_snapshot_,
         const RangesInDataPart & part_with_ranges_,
+        const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_,
         VirtualFields shared_virtual_fields_,
         Names required_columns_,
         bool use_uncompressed_cache_,
@@ -75,6 +77,7 @@ public:
     /// For two stage search cases, execute first stage vector scan.
     static VectorAndTextResultInDataParts selectPartsByIndexes(
         const RangesInDataParts & parts_with_ranges,
+        const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot,
         const StorageMetadataPtr & metadata_snapshot,
         const SelectQueryInfo & query_info,
         const std::vector<bool> & vec_support_two_stage_searches,
@@ -95,7 +98,7 @@ protected:
     bool readPrimaryKeyBin(Columns & out_columns);
 
     /// Sets up range readers corresponding to data readers
-    void initializeRangeReaders();
+    void initializeReadersChain();
 
     const MergeTreeData & storage;
     StorageSnapshotPtr storage_snapshot;
@@ -137,12 +140,12 @@ protected:
     /// and it's better to do it lazily in `getNewTaskImpl`, which is executing in parallel.
     void finish();
 
-    MergeTreeReadTaskPtr createTask(MarkRanges ranges) const;
+    MergeTreeReadTaskPtr createTask(MarkRanges ranges);
 
     MergeTreeReadTask::Extras getExtras() const;
 
     /// Reference from MergeTreeReadPoolBase::fillPerPartInfos()
-    MergeTreeReadTaskInfoPtr initializeReadTaskInfo() const;
+    MergeTreeReadTaskInfoPtr initializeReadTaskInfo();
 
     /// Used by Task
     Names required_columns;
@@ -160,7 +163,11 @@ protected:
     /// Mark ranges we should read (in ascending order)
     MarkRanges all_mark_ranges;
 
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot;
+
     size_t total_rows = 0;
+
+    RangesInPatchParts ranges_in_patch_parts;
 
 private:
     bool getNewTaskImpl();
@@ -191,6 +198,7 @@ private:
         const MergeTreeData & storage_,
         const StorageSnapshotPtr & storage_snapshot_,
         const MergeTreeData::DataPartPtr & data_part_,
+        const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_,
         const MergeTreeReadTask::BlockSizeParams & block_size_params_,
         MarkRanges mark_ranges,
         const PrewhereInfoPtr & prewhere_info_copy,
@@ -205,6 +213,7 @@ private:
         const MergeTreeData & storage_,
         const StorageSnapshotPtr & storage_snapshot_,
         const MergeTreeData::DataPartPtr & data_part_,
+        const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_,
         const MergeTreeReadTask::BlockSizeParams & block_size_params_,
         const MergeTreeReaderSettings & reader_settings_,
         ContextPtr context_,

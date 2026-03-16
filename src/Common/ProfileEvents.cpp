@@ -104,8 +104,19 @@
     M(LocalWriteThrottlerBytes, "Bytes passed through 'max_local_write_bandwidth_for_server'/'max_local_write_bandwidth' throttler.") \
     M(LocalWriteThrottlerSleepMicroseconds, "Total time a query was sleeping to conform 'max_local_write_bandwidth_for_server'/'max_local_write_bandwidth' throttling.") \
     M(ThrottlerSleepMicroseconds, "Total time a query was sleeping to conform all throttling settings.") \
-    M(PartsWithAppliedMutationsOnFly, "Total number of parts for which there was any mutation applied on fly") \
-    M(MutationsAppliedOnFlyInAllParts, "The sum of number of applied mutations on-fly for part among all read parts") \
+    M(ReadTasksWithAppliedMutationsOnFly, "Total number of read tasks for which there was any mutation applied on fly") \
+    M(MutationsAppliedOnFlyInAllReadTasks, "Total number of applied mutations on-fly among all read tasks") \
+    M(ReadTasksWithAppliedPatches, "Total number of read tasks for which there was any patch part applied") \
+    M(PatchesAppliedInAllReadTasks, "Total number of applied patch parts among all read tasks") \
+    M(PatchesMergeAppliedInAllReadTasks, "Total number of applied patch parts with Merge mode among all read tasks") \
+    M(PatchesJoinAppliedInAllReadTasks, "Total number of applied patch parts with Join mode among all read tasks") \
+    M(ApplyPatchesMicroseconds, "Total time spent applying patch parts") \
+    M(ReadPatchesMicroseconds, "Total time spent reading patch parts") \
+    M(BuildPatchesMergeMicroseconds, "Total time spent building indexes for applying patch parts with Merge mode") \
+    M(BuildPatchesJoinMicroseconds, "Total time spent building indexes and hash tables for applying patch parts with Join mode") \
+    M(ApplyPatchesMergeMicroseconds, "Total time spent applying patch parts with Merge mode") \
+    M(ApplyPatchesJoinMicroseconds, "Total time spent applying patch parts with Join mode") \
+    M(AnalyzePatchRangesMicroseconds, "Total time spent analyzing index of patch parts") \
     \
     M(SchedulerIOReadRequests, "Resource requests passed through scheduler for IO reads.") \
     M(SchedulerIOReadBytes, "Bytes passed through scheduler for IO reads.") \

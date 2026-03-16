@@ -28,6 +28,14 @@ struct BlockOffsetColumn
     static const ASTPtr codec;
 };
 
+
 Field getFieldForConstVirtualColumn(const String & column_name, const IMergeTreeDataPart & part);
+
+struct PartDataVersionColumn
+{
+    static const String name;
+    static const DataTypePtr type;
+};
+
 
 }

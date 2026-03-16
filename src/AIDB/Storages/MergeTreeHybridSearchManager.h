@@ -47,12 +47,12 @@ class MergeTreeHybridSearchManager : public MergeTreeBaseSearchManager
 {
 public:
     MergeTreeHybridSearchManager(
-        StorageMetadataPtr metadata_, HybridSearchInfoPtr hybrid_search_info_, ContextPtr context_, bool support_two_stage_search_ = false)
+        StorageMetadataPtr metadata_, const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_, HybridSearchInfoPtr hybrid_search_info_, ContextPtr context_, bool support_two_stage_search_ = false)
         : MergeTreeBaseSearchManager{metadata_, context_, hybrid_search_info_ ? hybrid_search_info_->function_column_name : ""}
         , hybrid_search_info(hybrid_search_info_)
     {
         if (hybrid_search_info->vector_scan_info)
-            vector_scan_manager = make_shared<MergeTreeVSManager>(metadata_, hybrid_search_info->vector_scan_info, context_, support_two_stage_search_);
+            vector_scan_manager = make_shared<MergeTreeVSManager>(metadata_, mutations_snapshot_, hybrid_search_info->vector_scan_info, context_, support_two_stage_search_);
         if (hybrid_search_info->text_search_info)
             text_search_manager = make_shared<MergeTreeTextSearchManager>(metadata_, hybrid_search_info->text_search_info, context_);
         if (hybrid_search_info->sparse_search_info)

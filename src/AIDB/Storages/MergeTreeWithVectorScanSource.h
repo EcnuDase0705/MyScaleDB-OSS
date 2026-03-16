@@ -50,6 +50,7 @@ private:
 /// Create stream for reading parts from MergeTree.
 Pipe createReadInOrderFromPartsSource(
     const RangesInDataParts & parts_with_ranges,
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot,
     Names columns_to_read,
     const StorageSnapshotPtr & storage_snapshot,
     String log_name,
@@ -65,6 +66,7 @@ Pipe createReadInOrderFromPartsSource(
 /// Create stream for parallel reading single part from MergeTree.
 Pipe createReadFromPoolWithFilterFromPartSource(
     RangesInDataParts parts_with_ranges,
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot,
     Names columns_to_read,
     AIDB::VIBitmapPtr filter,
     const StorageSnapshotPtr & storage_snapshot,

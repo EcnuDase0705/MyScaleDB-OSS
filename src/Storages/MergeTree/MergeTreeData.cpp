@@ -56,6 +56,7 @@
 #include <Interpreters/TransactionLog.h>
 #include <Interpreters/TreeRewriter.h>
 #include <Interpreters/inplaceBlockConversions.h>
+#include <Interpreters/MutationsInterpreter.h>
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTIndexDeclaration.h>
 #include <Parsers/ASTHelpers.h>
@@ -71,6 +72,8 @@
 #include <Processors/Formats/IInputFormat.h>
 #include <Processors/QueryPlan/QueryIdHolder.h>
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
+#include <Processors/Transforms/SquashingTransform.h>
+#include <Processors/Transforms/DeduplicationTokenTransforms.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeVirtualColumns.h>
 #include <Storages/Freeze.h>
@@ -85,6 +88,8 @@
 #include <Storages/StorageMergeTree.h>
 #include <Storages/StorageReplicatedMergeTree.h>
 #include <Storages/VirtualColumnUtils.h>
+#include <Storages/MergeTree/LoadedMergeTreeDataPartInfoForReader.h>
+#include <QueryPipeline/QueryPipelineBuilder.h>
 
 #include <boost/range/algorithm_ext/erase.hpp>
 #include <base/insertAtEnd.h>
@@ -355,6 +360,119 @@ DataPartsLock::~DataPartsLock()
         ProfileEvents::increment(ProfileEvents::PartsLockHoldMicroseconds, lock_watch->elapsedMicroseconds());
 }
 
+static Int64 extractVersion(const auto & versions, const String & partition_id, Int64 default_value)
+{
+    if (!versions)
+        return default_value;
+
+    auto it = versions->find(partition_id);
+    if (it == versions->end())
+        return default_value;
+
+    return it->second;
+}
+
+Int64 MergeTreeData::IMutationsSnapshot::getMinPartDataVersionForPartition(const Params & params, const String & partition_id)
+{
+    return extractVersion(params.min_part_data_versions, partition_id, std::numeric_limits<Int64>::min());
+}
+
+Int64 MergeTreeData::IMutationsSnapshot::getMaxMutationVersionForPartition(const Params & params, const String & partition_id)
+{
+    return extractVersion(params.max_mutation_versions, partition_id, std::numeric_limits<Int64>::max());
+}
+
+bool MergeTreeData::IMutationsSnapshot::needIncludeMutationToSnapshot(const Params & params, const MutationCommands & commands)
+{
+    for (const auto & command : commands)
+    {
+        if (params.need_data_mutations && AlterConversions::isSupportedDataMutation(command.type))
+            return true;
+
+        if (params.need_alter_mutations && AlterConversions::isSupportedAlterMutation(command.type))
+            return true;
+
+        /// Metadata mutations must be included into the snapshot regardless of the parameters.
+        if (AlterConversions::isSupportedMetadataMutation(command.type))
+            return true;
+    }
+
+    return false;
+}
+
+MergeTreeData::MutationsSnapshotBase::MutationsSnapshotBase(Params params_, MutationCounters counters_, DataPartsVector patches_)
+    : params(std::move(params_))
+    , counters(std::move(counters_))
+    , patches_by_partition(getPatchPartsByPartition(patches_, params.max_mutation_versions))
+{
+}
+
+void MergeTreeData::MutationsSnapshotBase::addPatches(DataPartsVector patches_)
+{
+    if (patches_.empty())
+        return;
+
+    patches_by_partition = getPatchPartsByPartition(patches_, params.max_mutation_versions);
+    params.need_patch_parts = true;
+}
+
+NameSet MergeTreeData::MutationsSnapshotBase::getColumnsUpdatedInPatches() const
+{
+    if (!params.need_patch_parts)
+        return {};
+
+    NameSet res;
+    for (const auto & [_, patches] : patches_by_partition)
+    {
+        for (const auto & patch : patches)
+        {
+            const auto & columns = patch->getColumns();
+            auto metadata_snapshot = patch->storage.getInMemoryMetadataPtr();
+
+            for (const auto & column : columns)
+            {
+                if (!isPatchPartSystemColumn(column.name))
+                    res.insert(column.name);
+            }
+        }
+    }
+    return res;
+}
+
+void MergeTreeData::MutationsSnapshotBase::addSupportedCommands(const MutationCommands & commands, UInt64 mutation_version, MutationCommands & result_commands) const
+{
+    for (const auto & command : commands | std::views::reverse)
+    {
+        bool is_supported = AlterConversions::isSupportedMetadataMutation(command.type)
+            || (params.need_data_mutations && AlterConversions::isSupportedDataMutation(command.type))
+            || (params.need_alter_mutations && AlterConversions::isSupportedAlterMutation(command.type));
+
+        if (is_supported)
+        {
+            auto & result_command = result_commands.emplace_back(command);
+            result_command.mutation_version = mutation_version;
+        }
+    }
+}
+
+PatchParts MergeTreeData::MutationsSnapshotBase::getPatchesForPart(const DataPartPtr & part) const
+{
+    if (!params.need_patch_parts)
+        return {};
+
+    auto in_partition = patches_by_partition.find(part->info.getPartitionId());
+    if (in_partition == patches_by_partition.end())
+        return {};
+
+    PatchParts res;
+    for (const auto & patch_part : in_partition->second)
+    {
+        auto patch_infos = DB::getPatchesForPart(part->info, patch_part);
+        std::move(patch_infos.begin(), patch_infos.end(), std::back_inserter(res));
+    }
+    return res;
+}
+
 MergeTreeData::MergeTreeData(
     const StorageID & table_id_,
     const StorageInMemoryMetadata & metadata_,
@@ -459,7 +577,7 @@ VirtualColumnsDescription MergeTreeData::createVirtuals(const StorageInMemoryMet
     desc.addEphemeral("_partition_id", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()), "Name of partition");
     desc.addEphemeral("_sample_factor", std::make_shared<DataTypeFloat64>(), "Sample factor (from the query)");
     desc.addEphemeral("_part_offset", std::make_shared<DataTypeUInt64>(), "Number of row in the part");
-    desc.addEphemeral("_part_data_version", std::make_shared<DataTypeUInt64>(), "Data version of part (either min block number or mutation version)");
+    desc.addEphemeral(PartDataVersionColumn::name, PartDataVersionColumn::type, "Data version of part (either min block number or mutation version)");
 
     if (metadata.hasPartitionKey())
     {
@@ -487,6 +605,28 @@ StoragePolicyPtr MergeTreeData::getStoragePolicy() const
         storage_policy = context->getStoragePolicy(settings->storage_policy);
 
     return storage_policy;
+}
+
+std::map<std::string, DiskPtr> MergeTreeData::getDistinctDisksForParts(const DataPartsVector & parts_list) const
+{
+    if (parts_list.empty())
+        return {};
+
+    std::map<std::string, DiskPtr> results;
+    auto storage_policy = getStoragePolicy();
+
+    for (const auto & part : parts_list)
+    {
+        auto disk_name = part->getDataPartStorage().getDiskName();
+        DiskPtr disk = storage_policy->tryGetDiskByName(disk_name);
+        if (disk == nullptr)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Couldn't find disk '{}' for part {}",
+                            disk_name, part->name);
+
+        results.try_emplace(disk_name, disk);
+    }
+
+    return results;
 }
 
 ConditionSelectivityEstimator MergeTreeData::getConditionSelectivityEstimatorByPredicate(
@@ -708,7 +848,7 @@ void MergeTreeData::checkProperties(
         {
             /// Check if vector index name is duplicated
             if (vec_indices_names.find(vec_index.name) != vec_indices_names.end())
-                throw Exception(ErrorCodes::LOGICAL_ERROR, "Vector index with name {} already exists", backQuote(vec_index.name));
+                throw Exception(ErrorCodes::INVALID_VECTOR_INDEX, "Vector index with name {} already exists", backQuote(vec_index.name));
 
             vec_indices_names.insert(vec_index.name);
 
@@ -763,6 +903,9 @@ void MergeTreeData::setProperties(
     checkProperties(new_metadata, old_metadata, attach, false, allow_nullable_key, local_context);
     setInMemoryMetadata(new_metadata);
     setVirtuals(createVirtuals(new_metadata));
+
+    std::lock_guard lock(patch_parts_metadata_mutex);
+    patch_parts_metadata_cache.clear();
 }
 
 namespace
@@ -1257,7 +1400,7 @@ Int64 MergeTreeData::getMaxBlockNumber() const
 
 void MergeTreeData::PartLoadingTree::add(const MergeTreePartInfo & info, const String & name, const DiskPtr & disk)
 {
-    auto & current_ptr = root_by_partition[info.partition_id];
+    auto & current_ptr = root_by_partition[info.getPartitionId()];
     if (!current_ptr)
         current_ptr = std::make_shared<Node>(MergeTreePartInfo{}, "", disk);
 
@@ -2629,7 +2772,7 @@ void MergeTreeData::rollbackDeletingParts(const MergeTreeData::DataPartsVector &
     }
 }
 
-void MergeTreeData::removePartsFinally(const MergeTreeData::DataPartsVector & parts)
+void MergeTreeData::removePartsFinally(const MergeTreeData::DataPartsVector & parts, MergeTreeData::DataPartsVector * removed_parts)
 {
     if (parts.empty())
         return;
@@ -2652,6 +2795,9 @@ void MergeTreeData::removePartsFinally(const MergeTreeData::DataPartsVector & pa
 
             LOG_TEST(log, "removePartsFinally: removing {} from data_parts_indexes", (*it)->getNameWithState());
             data_parts_indexes.erase(it);
+
+            if (removed_parts)
+                removed_parts->push_back(part);
         }
     }
 
@@ -2679,7 +2825,8 @@ void MergeTreeData::removePartsFinally(const MergeTreeData::DataPartsVector & pa
 
         for (const auto & part : parts)
         {
-            part_log_elem.partition_id = part->info.partition_id;
+            part_log_elem.partition_id = part->info.getPartitionId();
+            part_log_elem.partition = part->partition.serializeToString(part->getMetadataSnapshot());
             part_log_elem.part_name = part->name;
             part_log_elem.bytes_compressed_on_disk = part->getBytesOnDisk();
             part_log_elem.bytes_uncompressed = part->getBytesUncompressedOnDisk();
@@ -3153,6 +3300,46 @@ size_t MergeTreeData::clearEmptyParts()
     }
 
     return parts_names_to_drop.size();
+}
+
+size_t MergeTreeData::clearUnusedPatchParts()
+{
+    if (!getSettings()->remove_unused_patch_parts)
+        return 0;
+
+    auto patch_parts = getPatchPartsVectorForInternalUsage();
+    auto regular_parts = getDataPartsVectorForInternalUsage();
+
+    std::unordered_map<std::string_view, UInt64> min_data_version_by_partition;
+
+    for (const auto & part : regular_parts)
+    {
+        UInt64 data_version = part->info.getDataVersion();
+        auto [it, inserted] = min_data_version_by_partition.emplace(part->info.getPartitionId(), data_version);
+
+        if (!inserted)
+            it->second = std::min(it->second, data_version);
+    }
+
+    Names patch_names_to_drop;
+
+    for (const auto & patch : patch_parts)
+    {
+        auto partition_id = patch->info.getOriginalPartitionId();
+        UInt64 max_data_version = patch->getSourcePartsSet().getMaxDataVersion();
+
+        auto it = min_data_version_by_partition.find(partition_id);
+        if (it == min_data_version_by_partition.end() || max_data_version <= it->second)
+            patch_names_to_drop.push_back(patch->name);
+    }
+
+    for (const auto & name : patch_names_to_drop)
+    {
+        LOG_INFO(log, "Will drop unused patch part {}", name);
+        dropPartNoWaitNoThrow(name);
+    }
+
+    return patch_names_to_drop.size();
 }
 
 void MergeTreeData::rename(const String & new_table_path, const StorageID & new_table_id)
@@ -4067,7 +4254,7 @@ MergeTreeData::PartHierarchy MergeTreeData::getPartHierarchy(
 
     /// Parts contained in the part are consecutive in data_parts, intersecting the insertion place for the part itself.
     auto it_middle = data_parts_by_state_and_info.lower_bound(DataPartStateAndInfo{state, part_info});
-    auto committed_parts_range = getDataPartsStateRange(state);
+    auto committed_parts_range = getDataPartsStateRange(state, part_info.getKind());
 
     /// Go to the left.
     DataPartIteratorByStateAndInfo begin = it_middle;
@@ -4165,7 +4352,7 @@ MergeTreeData::DataPartsVector MergeTreeData::getActivePartsToReplace(
 
 void MergeTreeData::checkPartPartition(MutableDataPartPtr & part, DataPartsLock & lock) const
 {
-    if (DataPartPtr existing_part_in_partition = getAnyPartInPartition(part->info.partition_id, lock))
+    if (DataPartPtr existing_part_in_partition = getAnyPartInPartition(part->info.getPartitionId(), lock))
     {
         if (part->partition.value != existing_part_in_partition->partition.value)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "Partition value mismatch between two parts with the same partition ID. "
@@ -4475,11 +4662,11 @@ DataPartsVector MergeTreeData::grabActivePartsToRemoveForDropRange(
     if (drop_range.min_block > drop_range.max_block)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid drop range: {}", drop_range.getPartNameForLogs());
 
-    auto partition_range = getVisibleDataPartsVectorInPartition(txn, drop_range.partition_id, &lock);
+    auto partition_range = getVisibleDataPartsVectorInPartition(txn, drop_range.getPartitionId(), &lock);
 
     for (const DataPartPtr & part : partition_range)
     {
-        if (part->info.partition_id != drop_range.partition_id)
+        if (part->info.getPartitionId() != drop_range.getPartitionId())
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected partition_id of part {}. This is a bug.", part->name);
 
         /// It's a DROP PART and it's already executed by fetching some covering part
@@ -4555,7 +4742,8 @@ MergeTreeData::PartsToRemoveFromZooKeeper MergeTreeData::removePartsInRangeFromW
     /// We a going to remove active parts covered by drop_range without timeout.
     /// Let's also reset timeout for inactive parts
     /// and add these parts to list of parts to remove from ZooKeeper
-    auto inactive_parts_to_remove_immediately = getDataPartsVectorInPartitionForInternalUsage({DataPartState::Outdated, DataPartState::Deleting}, drop_range.partition_id, &lock);
+    auto inactive_parts_to_remove_immediately = getDataPartsVectorInPartitionForInternalUsage(
+        {DataPartState::Outdated, DataPartState::Deleting}, drop_range.getPartitionId(), &lock);
 
     /// FIXME refactor removePartsFromWorkingSet(...), do not remove parts twice
     removePartsFromWorkingSet(txn, parts_to_remove, clear_without_timeout, lock);
@@ -4788,9 +4976,9 @@ std::pair<size_t, size_t> MergeTreeData::getMaxPartsCountAndSizeForPartitionWith
 
     for (const auto & part : getDataPartsStateRange(state))
     {
-        if (!cur_partition_id || part->info.partition_id != *cur_partition_id)
+        if (!cur_partition_id || part->info.getPartitionId() != *cur_partition_id)
         {
-            cur_partition_id = &part->info.partition_id;
+            cur_partition_id = &part->info.getPartitionId();
             cur_parts_count = 0;
             cur_parts_size = 0;
         }
@@ -5089,15 +5277,13 @@ MergeTreeData::DataPartsVector MergeTreeData::getVisibleDataPartsVectorInPartiti
     return getVisibleDataPartsVectorInPartition(local_context->getCurrentTransaction().get(), partition_id);
 }
 
-
 MergeTreeData::DataPartsVector MergeTreeData::getVisibleDataPartsVectorInPartition(
     ContextPtr local_context, const String & partition_id, DataPartsLock & lock) const
 {
     return getVisibleDataPartsVectorInPartition(local_context->getCurrentTransaction().get(), partition_id, &lock);
 }
 
-MergeTreeData::DataPartsVector MergeTreeData::getVisibleDataPartsVectorInPartition(
-    MergeTreeTransaction * txn, const String & partition_id, DataPartsLock * acquired_lock) const
+MergeTreeData::DataPartsVector MergeTreeData::getVisibleDataPartsVectorInPartition(MergeTreeTransaction * txn, const String & partition_id, DataPartsLock * acquired_lock) const
 {
     if (txn)
     {
@@ -5116,7 +5302,6 @@ MergeTreeData::DataPartsVector MergeTreeData::getVisibleDataPartsVectorInPartiti
     return getDataPartsVectorInPartitionForInternalUsage(MergeTreeDataPartState::Active, partition_id, acquired_lock);
 }
 
-
 MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorInPartitionForInternalUsage(const DataPartStates & affordable_states, const String & partition_id, DataPartsLock * acquired_lock) const
 {
     auto lock = (acquired_lock) ? DataPartsLock() : lockParts();
@@ -5129,8 +5314,7 @@ MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorInPartitionForIn
     return res;
 }
 
-MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorInPartitionForInternalUsage(
-    const MergeTreeData::DataPartState & state, const String & partition_id, DataPartsLock * acquired_lock) const
+MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorInPartitionForInternalUsage(const MergeTreeData::DataPartState & state, const String & partition_id, DataPartsLock * acquired_lock) const
 {
     DataPartStateAndPartitionID state_with_partition{state, partition_id};
 
@@ -5974,7 +6158,7 @@ void MergeTreeData::restorePartsFromBackup(RestorerFromBackup & restorer, const 
                             String{data_path_in_backup_fs / part_name});
         }
 
-        if (partition_ids && !partition_ids->contains(part_info->partition_id))
+        if (partition_ids && !partition_ids->contains(part_info->getPartitionId()))
             continue;
 
         restorer.addDataRestoreTask(
@@ -6143,7 +6327,6 @@ MergeTreeData::MutableDataPartPtr MergeTreeData::loadPartRestoredFromBackup(cons
     UNREACHABLE();
 }
 
-
 String MergeTreeData::getPartitionIDFromQuery(const ASTPtr & ast, ContextPtr local_context, DataPartsLock * acquired_lock) const
 {
     const auto & partition_ast = ast->as<ASTPartition &>();
@@ -6307,17 +6490,15 @@ String MergeTreeData::getPartitionIDFromQuery(const ASTPtr & ast, ContextPtr loc
         DataPartPtr existing_part_in_partition = getAnyPartInPartition(partition_id, data_parts_lock);
         if (existing_part_in_partition && existing_part_in_partition->partition.value != partition.value)
         {
-            WriteBufferFromOwnString buf;
-            partition.serializeText(*this, buf, FormatSettings{});
+            auto partition_str = partition.serializeToString(existing_part_in_partition->getMetadataSnapshot());
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Parsed partition value: {} "
                             "doesn't match partition value for an existing part with the same partition ID: {}",
-                            buf.str(), existing_part_in_partition->name);
+                            partition_str, existing_part_in_partition->name);
         }
     }
 
     return partition_id;
 }
-
 
 DataPartsVector MergeTreeData::getVisibleDataPartsVector(ContextPtr local_context) const
 {
@@ -6377,7 +6558,6 @@ void MergeTreeData::filterVisibleDataParts(DataPartsVector & maybe_visible_parts
              visible_size, total_size, snapshot_version, current_tid, fmt::join(getPartsNames(maybe_visible_parts), ", "));
 }
 
-
 std::unordered_set<String> MergeTreeData::getPartitionIDsFromQuery(const ASTs & asts, ContextPtr local_context) const
 {
     std::unordered_set<String> partition_ids;
@@ -6414,28 +6594,29 @@ std::unordered_set<String> MergeTreeData::getAllPartitionIds() const
     std::string_view prev_id;
     for (const auto & part : getDataPartsStateRange(DataPartState::Active))
     {
-        if (prev_id == part->info.partition_id)
+        if (prev_id == part->info.getPartitionId())
             continue;
 
-        res.insert(part->info.partition_id);
-        prev_id = part->info.partition_id;
+        res.insert(part->info.getPartitionId());
+        prev_id = part->info.getPartitionId();
     }
     return res;
 }
 
-
-MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorForInternalUsage(
-    const DataPartStates & affordable_states, const DataPartsLock & /*lock*/, DataPartStateVector * out_states) const
+MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorForInternalUsage(const DataPartStates & affordable_states, const DataPartsKinds & affordable_kinds, const DataPartsLock & /*lock*/, DataPartStateVector * out_states) const
 {
     DataPartsVector res;
     DataPartsVector buf;
 
     for (auto state : affordable_states)
     {
-        auto range = getDataPartsStateRange(state);
-        std::swap(buf, res);
-        res.clear();
-        std::merge(range.begin(), range.end(), buf.begin(), buf.end(), std::back_inserter(res), LessDataPart());
+        for (auto kind : affordable_kinds)
+        {
+            auto range = getDataPartsStateRange(state, kind);
+            std::swap(buf, res);
+            res.clear();
+            std::merge(range.begin(), range.end(), buf.begin(), buf.end(), std::back_inserter(res), LessDataPart());
+        }
     }
 
     if (out_states != nullptr)
@@ -6448,15 +6629,61 @@ MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorForInternalUsage
     return res;
 }
 
-MergeTreeData::DataPartsVector
-MergeTreeData::getDataPartsVectorForInternalUsage(const DataPartStates & affordable_states, DataPartStateVector * out_states) const
+MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorForInternalUsage(const DataPartStates & affordable_states, const DataPartsKinds & affordable_kinds, DataPartStateVector * out_states) const
 {
     auto lock = lockParts();
-    return getDataPartsVectorForInternalUsage(affordable_states, lock, out_states);
+    return getDataPartsVectorForInternalUsage(affordable_states, affordable_kinds, lock, out_states);
 }
 
-MergeTreeData::ProjectionPartsVector
-MergeTreeData::getProjectionPartsVectorForInternalUsage(const DataPartStates & affordable_states, DataPartStateVector * out_states) const
+DataPartsVector MergeTreeData::getDataPartsVectorForInternalUsage(const DataPartStates & affordable_states, const DataPartsLock & lock, DataPartStateVector * out_states) const
+{
+    return getDataPartsVectorForInternalUsage(affordable_states, {DataPartKind::Regular}, lock, out_states);
+}
+
+MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorForInternalUsage(const DataPartStates & affordable_states, DataPartStateVector * out_states) const
+{
+    auto lock = lockParts();
+    return getDataPartsVectorForInternalUsage(affordable_states, {DataPartKind::Regular}, lock, out_states);
+}
+
+DataPartsVector MergeTreeData::getPatchPartsVectorForInternalUsage(const DataPartStates & affordable_states, const DataPartsLock & lock, DataPartStateVector * out_states) const
+{
+    return getDataPartsVectorForInternalUsage(affordable_states, {DataPartKind::Patch}, lock, out_states);
+}
+
+DataPartsVector MergeTreeData::getPatchPartsVectorForInternalUsage(const DataPartStates & affordable_states, DataPartStateVector * out_states) const
+{
+    auto lock = lockParts();
+    return getDataPartsVectorForInternalUsage(affordable_states, {DataPartKind::Patch}, lock, out_states);
+}
+
+DataPartsVector MergeTreeData::getPatchPartsVectorForInternalUsage() const
+{
+    auto lock = lockParts();
+    return getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Patch}, lock);
+}
+
+DataPartsVector MergeTreeData::getPatchPartsVectorForPartition(const String & partition_id, const DataPartsLock & /*lock*/) const
+{
+    DataPartsVector res;
+    auto range = getDataPartsStateRange(DataPartState::Active, DataPartKind::Patch);
+
+    for (const auto & part : range)
+    {
+        if (isPatchForPartition(part->info, partition_id))
+            res.push_back(part);
+    }
+
+    return res;
+}
+
+DataPartsVector MergeTreeData::getPatchPartsVectorForPartition(const String & partition_id) const
+{
+    auto lock = lockParts();
+    return getPatchPartsVectorForPartition(partition_id, lock);
+}
+
+MergeTreeData::ProjectionPartsVector MergeTreeData::getProjectionPartsVectorForInternalUsage(const DataPartStates & affordable_states, DataPartStateVector * out_states) const
 {
     auto lock = lockParts();
     ProjectionPartsVector res;
@@ -6617,7 +6844,7 @@ void MergeTreeData::dropDetached(const ASTPtr & partition, bool part, ContextPtr
             partition_id = getPartitionIDFromQuery(partition, local_context);
         DetachedPartsInfo detached_parts = getDetachedParts();
         for (const auto & part_info : detached_parts)
-            if (part_info.valid_name && (all || part_info.partition_id == partition_id)
+            if (part_info.valid_name && (all || part_info.getPartitionId() == partition_id)
                 && part_info.prefix != "attaching" && part_info.prefix != "deleting")
                 renamed_parts.addPart(part_info.dir_name, "deleting_" + part_info.dir_name, part_info.disk);
     }
@@ -6673,7 +6900,7 @@ MergeTreeData::MutableDataPartsVector MergeTreeData::tryLoadPartsToAttach(const 
         auto detached_parts = getDetachedParts();
         std::erase_if(detached_parts, [&partition_id](const DetachedPartInfo & part_info)
         {
-            return !part_info.valid_name || !part_info.prefix.empty() || (!partition_id.empty() && part_info.partition_id != partition_id);
+            return !part_info.valid_name || !part_info.prefix.empty() || (!partition_id.empty() && part_info.getPartitionId() != partition_id);
         });
 
         for (const auto & part_info : detached_parts)
@@ -6730,6 +6957,67 @@ MergeTreeData::MutableDataPartsVector MergeTreeData::tryLoadPartsToAttach(const 
     }
 
     return loaded_parts;
+}
+
+bool MergeTreeData::assertNoPatchesForParts(const DataPartsVector & parts, const DataPartsVector & patches, std::string_view command, bool throw_on_error) const
+{
+    if (parts.empty() || patches.empty())
+        return true;
+
+    const auto & partition_id = parts.front()->info.getPartitionId();
+
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    for (const auto & part : parts)
+    {
+        if (part->info.getPartitionId() != partition_id)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Parts belong to different partitions: {} and {}", part->info.getPartitionId(), partition_id);
+    }
+
+    for (const auto & patch : patches)
+    {
+        if (!isPatchForPartition(patch->info, partition_id))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Patch part {} doesn't belong to partition {}", patch->name, partition_id);
+    }
+#endif
+
+    Int64 min_data_version = std::numeric_limits<Int64>::max();
+
+    for (const auto & part : parts)
+    {
+        min_data_version = std::min(min_data_version, part->info.getDataVersion());
+    }
+
+    size_t num_patches = 0;
+    for (const auto & patch : patches)
+    {
+        if (patchHasHigherDataVersion(*patch, min_data_version))
+            ++num_patches;
+    }
+
+    if (num_patches > 0)
+    {
+        auto base_message = fmt::format(
+            "Cannot execute command \"{}\" because there are {} unapplied patch parts for partition {}",
+            command, num_patches, partition_id);
+
+        if (!throw_on_error)
+        {
+            LOG_TRACE(log, fmt::runtime(base_message));
+            return false;
+        }
+
+        auto table_name = parts.front()->storage.getStorageID().getFullTableName();
+
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "{}.\n"
+            "To execute it you need to:\n"
+            "1. Stop UPDATE queries that affect partition {}.\n"
+            "2. Run query \"ALTER TABLE {} APPLY PATCHES IN PARTITION ID '{}'\".\n"
+            "3. Retry command \"{}\"",
+            base_message, partition_id, table_name, partition_id, command);
+    }
+
+    return true;
 }
 
 namespace
@@ -6939,16 +7227,18 @@ CompressionCodecPtr MergeTreeData::getCompressionCodecForPart(size_t part_size_c
         static_cast<double>(part_size_compressed) / getTotalActiveSizeInBytes());
 }
 
-
-MergeTreeData::DataParts MergeTreeData::getDataParts(const DataPartStates & affordable_states) const
+MergeTreeData::DataParts MergeTreeData::getDataParts(const DataPartStates & affordable_states, const DataPartsKinds & affordable_kinds) const
 {
     DataParts res;
     {
         auto lock = lockParts();
         for (auto state : affordable_states)
         {
-            auto range = getDataPartsStateRange(state);
-            res.insert(range.begin(), range.end());
+            for (auto kind : affordable_kinds)
+            {
+                auto range = getDataPartsStateRange(state, kind);
+                res.insert(range.begin(), range.end());
+            }
         }
     }
     return res;
@@ -6956,12 +7246,12 @@ MergeTreeData::DataParts MergeTreeData::getDataParts(const DataPartStates & affo
 
 MergeTreeData::DataParts MergeTreeData::getDataPartsForInternalUsage() const
 {
-    return getDataParts({DataPartState::Active});
+    return getDataParts({DataPartState::Active}, {MergeTreePartInfo::Kind::Regular});
 }
 
 MergeTreeData::DataPartsVector MergeTreeData::getDataPartsVectorForInternalUsage() const
 {
-    return getDataPartsVectorForInternalUsage({DataPartState::Active});
+    return getDataPartsVectorForInternalUsage({DataPartState::Active}, {DataPartKind::Regular});
 }
 
 MergeTreeData::DataPartPtr MergeTreeData::getAnyPartInPartition(
@@ -6969,7 +7259,7 @@ MergeTreeData::DataPartPtr MergeTreeData::getAnyPartInPartition(
 {
     auto it = data_parts_by_state_and_info.lower_bound(DataPartStateAndPartitionID{DataPartState::Active, partition_id});
 
-    if (it != data_parts_by_state_and_info.end() && (*it)->getState() == DataPartState::Active && (*it)->info.partition_id == partition_id)
+    if (it != data_parts_by_state_and_info.end() && (*it)->getState() == DataPartState::Active && (*it)->info.getPartitionId() == partition_id)
         return *it;
 
     return nullptr;
@@ -7199,8 +7489,6 @@ bool MergeTreeData::isPrimaryOrMinMaxKeyColumnPossiblyWrappedInFunctions(
     return false;
 }
 
-using PartitionIdToMaxBlock = std::unordered_map<String, Int64>;
-
 Block MergeTreeData::getMinMaxCountProjectionBlock(
     const StorageMetadataPtr & metadata_snapshot,
     const Names & required_columns,
@@ -7307,7 +7595,7 @@ Block MergeTreeData::getMinMaxCountProjectionBlock(
 
         if (max_block_numbers_to_read)
         {
-            auto blocks_iterator = max_block_numbers_to_read->find(part->info.partition_id);
+            auto blocks_iterator = max_block_numbers_to_read->find(part->info.getPartitionId());
             if (blocks_iterator == max_block_numbers_to_read->end() || part->info.max_block > blocks_iterator->second)
                 continue;
         }
@@ -7499,11 +7787,16 @@ UInt64 MergeTreeData::estimateNumberOfRowsToRead(
     ContextPtr query_context, const StorageSnapshotPtr & storage_snapshot, const SelectQueryInfo & query_info) const
 {
     const auto & snapshot_data = assert_cast<const MergeTreeData::SnapshotData &>(*storage_snapshot->data);
-    const auto & parts = snapshot_data.parts;
 
     MergeTreeDataSelectExecutor reader(*this);
     auto result_ptr = reader.estimateNumMarksToRead(
-        parts, {}, storage_snapshot->metadata, query_info, query_context, query_context->getSettingsRef().max_threads);
+        snapshot_data.parts,
+        snapshot_data.mutations_snapshot,
+        storage_snapshot->metadata->getColumns().getAll().getNames(),
+        storage_snapshot->metadata,
+        query_info,
+        query_context,
+        query_context->getSettingsRef().max_threads);
 
     UInt64 total_rows = result_ptr->selected_rows;
     if (query_info.trivial_limit > 0 && query_info.trivial_limit < total_rows)
@@ -7955,7 +8248,7 @@ PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
     size_t parts_processed = 0;
     for (const auto & part : data_parts)
     {
-        if (!matcher(part->info.partition_id))
+        if (!matcher(part->info.getPartitionId()))
             continue;
 
         LOG_DEBUG(log, "Freezing part {} snapshot will be placed at {}", part->name, backup_path);
@@ -7977,6 +8270,7 @@ PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
         {
             .make_source_readonly = true
         };
+
         auto new_storage = data_part_storage->freeze(
             backup_part_path,
             part->getDataPartStorage().getPartDirectory(),
@@ -7988,7 +8282,7 @@ PartitionCommandsResultInfo MergeTreeData::freezePartitionsByMatcher(
         part->is_frozen.store(true, std::memory_order_relaxed);
         result.push_back(PartitionCommandResultInfo{
             .command_type = "FREEZE PART",
-            .partition_id = part->info.partition_id,
+            .partition_id = part->info.getPartitionId(),
             .part_name = part->name,
             .backup_path = new_storage->getFullRootPath(),
             .part_backup_path = new_storage->getFullPath(),
@@ -8100,7 +8394,13 @@ try
     part_log_elem.database_name = table_id.database_name;
     part_log_elem.table_name = table_id.table_name;
     part_log_elem.table_uuid = table_id.uuid;
-    part_log_elem.partition_id = MergeTreePartInfo::fromPartName(new_part_name, format_version).partition_id;
+    part_log_elem.partition_id = MergeTreePartInfo::fromPartName(new_part_name, format_version).getPartitionId();
+
+    if (result_part)
+        part_log_elem.partition = result_part->partition.serializeToString(result_part->getMetadataSnapshot());
+    else if (!source_parts.empty())
+        part_log_elem.partition = source_parts.front()->partition.serializeToString(source_parts.front()->getMetadataSnapshot());
+
     part_log_elem.part_name = new_part_name;
 
     if (result_part)
@@ -8539,15 +8839,125 @@ bool MergeTreeData::canUsePolymorphicParts(const MergeTreeSettings & settings, S
     return true;
 }
 
-AlterConversionsPtr MergeTreeData::getAlterConversionsForPart(MergeTreeDataPartPtr part) const
+AlterConversionsPtr MergeTreeData::getAlterConversionsForPart(
+    const MergeTreeDataPartPtr & part,
+    const MutationsSnapshotPtr & mutations,
+    const ContextPtr & query_context)
 {
-    auto commands = getAlterMutationCommandsForPart(part);
+    auto commands = mutations->getOnFlyMutationCommandsForPart(part);
+    auto patches = mutations->getPatchesForPart(part);
+    PatchPartsForReader patches_for_reader;
 
-    auto result = std::make_shared<AlterConversions>();
-    for (const auto & command : commands | std::views::reverse)
-        result->addMutationCommand(command);
+    for (auto & patch : patches)
+    {
+        auto patch_commands = mutations->getOnFlyMutationCommandsForPart(patch.part);
+        auto patch_conversions = std::make_shared<AlterConversions>(patch_commands, PatchPartsForReader{}, query_context);
+        auto patch_for_reader = std::make_shared<LoadedMergeTreeDataPartInfoForReader>(std::move(patch.part), std::move(patch_conversions));
 
-    return result;
+        patches_for_reader.push_back(PatchPartInfoForReader
+        {
+            .mode = patch.mode,
+            .part = std::move(patch_for_reader),
+            .source_parts = std::move(patch.source_parts),
+            .source_data_version = patch.source_data_version,
+        });
+    }
+
+    return std::make_shared<AlterConversions>(commands, patches_for_reader, query_context);
+}
+
+StorageMetadataPtr MergeTreeData::getPatchPartMetadata(const ColumnsDescription & patch_part_desc, const String & patch_partition_id, ContextPtr local_context) const
+{
+    std::lock_guard lock(patch_parts_metadata_mutex);
+
+    auto & metadata_snapshot = patch_parts_metadata_cache[patch_partition_id];
+    if (!metadata_snapshot)
+        metadata_snapshot = DB::getPatchPartMetadata(patch_part_desc, local_context);
+
+    return metadata_snapshot;
+}
+
+MergeTreeData::MergingParams MergeTreeData::getMergingParamsForPatchParts()
+{
+    MergingParams params;
+    params.mode = MergingParams::Replacing;
+    params.version_column = PartDataVersionColumn::name;
+    return params;
+}
+
+tl::expected<void, PreformattedMessage> MergeTreeData::supportsLightweightUpdate() const
+{
+    if (format_version < MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING)
+        return tl::unexpected(PreformattedMessage::create(
+            "Lightweight updates are supported only for tables with custom partitioning"));
+
+    if (merging_params.mode == MergingParams::Summing || merging_params.mode == MergingParams::Aggregating || merging_params.mode == MergingParams::Graphite)
+        return tl::unexpected(PreformattedMessage::create(
+            "Lightweight updates are not supported for tables with {}MergeTree engine", merging_params.getModeName()));
+
+    const auto data_settings = getSettings();
+    if (!data_settings->enable_block_number_column)
+        return tl::unexpected(PreformattedMessage::create(
+            "Lightweight updates are supported only for tables with materialized _block_number column. "
+            "Run 'MODIFY SETTING enable_block_number_column = 1' command to enable it"));
+
+    if (!data_settings->enable_block_offset_column)
+        return tl::unexpected(PreformattedMessage::create(
+            "Lightweight updates are supported only for tables with materialized _block_offset column. "
+            "Run 'MODIFY SETTING enable_block_offset_column = 1' command to enable it"));
+
+    return {};
+}
+
+QueryPipeline MergeTreeData::updateLightweightImpl(const MutationCommands & commands, ContextPtr query_context)
+{
+    auto it = std::ranges::find_if(commands, [](const auto & cmd) { return cmd.type != MutationCommand::UPDATE; });
+    if (it != commands.end())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Got unexpected command with type {} in lightweight update", it->type);
+
+    LOG_DEBUG(log, "Executing lightweight update with commands: {}", commands.toString());
+
+    MutationCommands commands_to_run;
+    const auto & system_columns = getPatchPartSystemColumns();
+
+    for (const auto & [name, type] : system_columns)
+    {
+        commands_to_run.push_back(MutationCommand
+        {
+            .type = MutationCommand::READ_COLUMN,
+            .column_name = name,
+            .data_type = type,
+        });
+    }
+
+    commands_to_run.insert(commands_to_run.end(), commands.begin(), commands.end());
+
+    MutationsInterpreter::Settings mutation_settings(true);
+    mutation_settings.return_mutated_rows = true;
+    mutation_settings.max_threads = query_context->getSettingsRef().max_threads;
+    mutation_settings.recalculate_dependencies_of_updated_columns = false;
+
+    MutationsInterpreter interpreter(
+        shared_from_this(), getInMemoryMetadataPtr(),
+        commands_to_run, query_context, mutation_settings);
+
+    auto pipeline_builder = interpreter.execute();
+    if (!pipeline_builder.initialized())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Cannot execute lightweight update with uninitialized pipeline");
+
+    pipeline_builder.resize(1);
+    pipeline_builder.addTransform(std::make_shared<SimpleSquashingChunksTransform>(
+        pipeline_builder.getHeader(),
+        query_context->getSettingsRef().min_insert_block_size_rows,
+        query_context->getSettingsRef().min_insert_block_size_bytes));
+
+    /// Required by MergeTree sinks.
+    pipeline_builder.addSimpleTransform([&](const Block & header) -> ProcessorPtr
+    {
+        return std::make_shared<DeduplicationToken::AddTokenInfoTransform>(header);
+    });
+
+    return QueryPipelineBuilder::getPipeline(std::move(pipeline_builder));
 }
 
 size_t MergeTreeData::getTotalMergesWithTTLInMergeList() const
@@ -8661,7 +9071,7 @@ ReservationPtr MergeTreeData::balancedReservation(
 
             for (const auto & part : currently_submerging_big_parts)
             {
-                if (part_info.partition_id == part->info.partition_id)
+                if (part_info.getPartitionId() == part->info.getPartitionId())
                     submerging_big_parts_from_partition.insert(part->name);
             }
 
@@ -8688,7 +9098,7 @@ ReservationPtr MergeTreeData::balancedReservation(
                 for (const auto & part : getDataPartsStateRange(MergeTreeData::DataPartState::Active))
                 {
                     if (part->isStoredOnDisk() && part->getBytesOnDisk() >= min_bytes_to_rebalance_partition_over_jbod
-                        && part_info.partition_id == part->info.partition_id)
+                        && part_info.getPartitionId() == part->info.getPartitionId())
                     {
                         auto name = part->getDataPartStorage().getDiskName();
                         auto it = disk_occupation.find(name);
@@ -8717,7 +9127,7 @@ ReservationPtr MergeTreeData::balancedReservation(
             {
                 // It's possible that the emerging big parts are committed and get added twice. Thus a set is used to deduplicate.
                 if (committed_big_parts_from_partition.find(name) == committed_big_parts_from_partition.end()
-                    && part_info.partition_id == emerging_part.partition_id)
+                    && part_info.getPartitionId() == emerging_part.partition_id)
                 {
                     auto it = disk_occupation.find(emerging_part.disk_name);
                     if (it != disk_occupation.end())
@@ -8774,7 +9184,7 @@ ReservationPtr MergeTreeData::balancedReservation(
                 if (reserved_space)
                 {
                     currently_emerging_big_parts.emplace(
-                        part_name, EmergingPartInfo{reserved_space->getDisk(0)->getName(), part_info.partition_id, part_size});
+                        part_name, EmergingPartInfo{reserved_space->getDisk(0)->getName(), part_info.getPartitionId(), part_size});
 
                     for (const auto & part : covered_parts)
                     {
@@ -8835,9 +9245,49 @@ void MergeTreeData::updateObjectColumns(const DataPartPtr & part, const DataPart
     DB::updateObjectColumns(object_columns, columns, part->getColumns());
 }
 
-bool MergeTreeData::supportsTrivialCountOptimization(const StorageSnapshotPtr &, ContextPtr) const
+bool MergeTreeData::supportsTrivialCountOptimization(const StorageSnapshotPtr & storage_snapshot, ContextPtr query_context) const
 {
-    return !hasLightweightDeletedMask();
+    if (hasLightweightDeletedMask())
+        return false;
+
+    const auto & settings = query_context->getSettingsRef();
+    if (!storage_snapshot)
+        return !settings.apply_mutations_on_fly && !settings.apply_patch_parts;
+
+    const auto & snapshot_data = assert_cast<const MergeTreeData::SnapshotData &>(*storage_snapshot->data);
+    const auto & mutations_snapshot = snapshot_data.mutations_snapshot;
+
+    return !mutations_snapshot->hasDataMutations() && !mutations_snapshot->hasPatchParts();
+}
+
+Int64 MergeTreeData::getMinMetadataVersion(const DataPartsVector & parts)
+{
+    Int64 version = -1;
+    for (const auto & part : parts)
+    {
+        Int64 part_version = part->getMetadataVersion();
+        if (version == -1 || part_version < version)
+            version = part_version;
+    }
+    return version;
+}
+
+MergeTreeData::PartitionIdToMinBlockPtr MergeTreeData::getMinDataVersionForEachPartition(const DataPartsVector & parts)
+{
+    PartitionIdToMinBlock partition_to_min_data_version;
+
+    for (const auto & part : parts)
+    {
+        const String & partition_id = part->info.getPartitionId();
+        const Int64 data_version = part->info.getDataVersion();
+
+        if (auto partition_it = partition_to_min_data_version.find(partition_id); partition_it != partition_to_min_data_version.end())
+            partition_it->second = std::min(partition_it->second, data_version);
+        else
+            partition_to_min_data_version.emplace(partition_id, data_version);
+    }
+
+    return std::make_shared<PartitionIdToMinBlock>(std::move(partition_to_min_data_version));
 }
 
 StorageSnapshotPtr MergeTreeData::getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const
@@ -8851,10 +9301,21 @@ StorageSnapshotPtr MergeTreeData::getStorageSnapshot(const StorageMetadataPtr & 
         object_columns_copy = object_columns;
     }
 
-    snapshot_data->alter_conversions.reserve(snapshot_data->parts.size());
-    for (const auto & part : snapshot_data->parts)
-        snapshot_data->alter_conversions.push_back(getAlterConversionsForPart(part));
+    bool apply_mutations_on_fly = query_context->getSettingsRef().apply_mutations_on_fly;
+    bool apply_patch_parts = query_context->getSettingsRef().apply_patch_parts;
 
+    IMutationsSnapshot::Params params
+    {
+        .metadata_version = metadata_snapshot->getMetadataVersion(),
+        .min_part_metadata_version = getMinMetadataVersion(snapshot_data->parts),
+        .min_part_data_versions = getMinDataVersionForEachPartition(snapshot_data->parts),
+        .max_mutation_versions = query_context->getPartitionIdToMaxBlock(getStorageID().uuid),
+        .need_data_mutations = apply_mutations_on_fly,
+        .need_alter_mutations = apply_mutations_on_fly || apply_patch_parts,
+        .need_patch_parts = apply_patch_parts,
+    };
+
+    snapshot_data->mutations_snapshot = getMutationsSnapshot(params);
     return std::make_shared<StorageSnapshot>(*this, metadata_snapshot, std::move(object_columns_copy), std::move(snapshot_data));
 }
 
@@ -9074,28 +9535,46 @@ void MergeTreeData::verifySortingKey(const KeyDescription & sorting_key)
     }
 }
 
-bool updateAlterConversionsMutations(const MutationCommands & commands, std::atomic<ssize_t> & alter_conversions_mutations, bool remove)
+static void updateMutationsCounters(MutationCounters & mutation_counters, const MutationCommands & commands, Int64 increment)
 {
+    mutation_counters.assertNotNegative();
+
+    bool has_data_mutation = false;
+    bool has_alter_mutation = false;
+    bool has_metadata_mutation = false;
+
     for (const auto & command : commands)
     {
-        if (AlterConversions::supportsMutationCommandType(command.type))
+        if (!has_data_mutation && AlterConversions::isSupportedDataMutation(command.type))
         {
-            if (remove)
-            {
-                --alter_conversions_mutations;
-                if (alter_conversions_mutations < 0)
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "On-fly mutations counter is negative ({})", alter_conversions_mutations);
-            }
-            else
-            {
-                if (alter_conversions_mutations < 0)
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "On-fly mutations counter is negative ({})", alter_conversions_mutations);
-                ++alter_conversions_mutations;
-            }
-            return true;
+            mutation_counters.num_data += increment;
+            has_data_mutation = true;
         }
+
+        if (!has_alter_mutation && AlterConversions::isSupportedAlterMutation(command.type))
+        {
+            mutation_counters.num_alter += increment;
+            has_alter_mutation = true;
+        }
+
+        if (!has_metadata_mutation && AlterConversions::isSupportedMetadataMutation(command.type))
+        {
+            mutation_counters.num_metadata += increment;
+            has_metadata_mutation = true;
+        }
+
+        mutation_counters.assertNotNegative();
     }
-    return false;
+}
+
+void incrementMutationsCounters(MutationCounters & mutation_counters, const MutationCommands & commands)
+{
+    updateMutationsCounters(mutation_counters, commands, 1);
+}
+
+void decrementMutationsCounters(MutationCounters & mutation_counters, const MutationCommands & commands)
+{
+    updateMutationsCounters(mutation_counters, commands, -1);
 }
 
 }

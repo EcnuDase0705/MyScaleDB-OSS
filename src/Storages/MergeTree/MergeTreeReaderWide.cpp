@@ -30,7 +30,7 @@ MergeTreeReaderWide::MergeTreeReaderWide(
     MarkCache * mark_cache_,
     MarkRanges mark_ranges_,
     MergeTreeReaderSettings settings_,
-    IMergeTreeDataPart::ValueSizeMap avg_value_size_hints_,
+    ValueSizeMap avg_value_size_hints_,
     const ReadBufferFromFileBase::ProfileCallback & profile_callback_,
     clockid_t clock_type_)
     : IMergeTreeReader(
@@ -65,6 +65,9 @@ MergeTreeReaderWide::MergeTreeReaderWide(
 void MergeTreeReaderWide::prefetchBeginOfRange(Priority priority)
 {
     prefetched_streams.clear();
+
+    if (all_mark_ranges.getNumberOfMarks() == 0)
+        return;
 
     try
     {

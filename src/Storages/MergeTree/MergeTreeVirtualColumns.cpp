@@ -30,6 +30,9 @@ const String BlockOffsetColumn::name = "_block_offset";
 const DataTypePtr BlockOffsetColumn::type = std::make_shared<DataTypeUInt64>();
 const ASTPtr BlockOffsetColumn::codec = getCompressionCodecDeltaLZ4();
 
+const String PartDataVersionColumn::name = "_part_data_version";
+const DataTypePtr PartDataVersionColumn::type = std::make_shared<DataTypeUInt64>();
+
 Field getFieldForConstVirtualColumn(const String & column_name, const IMergeTreeDataPart & part)
 {
     if (column_name == RowExistsColumn::name)
@@ -45,9 +48,9 @@ Field getFieldForConstVirtualColumn(const String & column_name, const IMergeTree
         return part.uuid;
 
     if (column_name == "_partition_id")
-        return part.info.partition_id;
+        return part.info.getPartitionId();
 
-    if (column_name == "_part_data_version")
+    if (column_name == PartDataVersionColumn::name)
         return part.info.getDataVersion();
 
     if (column_name == "_partition_value")

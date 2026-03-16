@@ -38,6 +38,9 @@ struct PrewhereExprStep
     /// Some PREWHERE steps should be executed without conversions.
     /// A step without alter conversion cannot be executed after step with alter conversions.
     bool perform_alter_conversions = false;
+
+    /// Version of mutation if step is a part of on-fly mutation.
+    std::optional<UInt64> mutation_version;
 };
 
 using PrewhereExprStepPtr = std::shared_ptr<PrewhereExprStep>;
@@ -99,22 +102,17 @@ class MergeTreeRangeReader
 public:
     MergeTreeRangeReader(
         IMergeTreeReader * merge_tree_reader_,
-        MergeTreeRangeReader * prev_reader_,
+        Block prev_reader_header_,
         const PrewhereExprStep * prewhere_info_,
-        bool last_reader_in_chain_,
         bool main_reader_);
 
     MergeTreeRangeReader() = default;
-
-    bool isReadingFinished() const;
 
     size_t numReadRowsInCurrentGranule() const;
     size_t numPendingRowsInCurrentGranule() const;
     size_t numRowsInCurrentGranule() const;
     size_t currentMark() const;
-
     bool isCurrentRangeFinished() const;
-    bool isInitialized() const { return is_initialized; }
 
     /// Names of virtual columns that are filled in RangeReader.
     static const NameSet virtuals_to_fill;
@@ -222,8 +220,10 @@ public:
         size_t numBytesRead() const { return num_bytes_read; }
 
     private:
-        /// Only MergeTreeRangeReader is supposed to access ReadResult internals.
         friend class MergeTreeRangeReader;
+        friend class MergeTreeReadersChain;
+        friend class MergeTreePatchReaderMerge;
+
         friend class IMergeTreeSelectAlgorithm;
         friend class MergeTreeBaseSearchManager;
         friend class MergeTreeVSManager;
@@ -275,6 +275,7 @@ public:
 
         /// Shrinks columns according to the diff between current and previous rows_per_granule.
         void shrink(Columns & old_columns, const NumRows & rows_per_granule_previous) const;
+        void shrink(Block & old_block, const NumRows & rows_per_granule_previous) const;
 
         /// Applies the filter to the columns and updates num_rows.
         void applyFilter(const FilterWithCachedCount & filter);
@@ -287,6 +288,12 @@ public:
 
         /// Contains columns that are not included into result but might be needed for default values calculation.
         Block additional_columns;
+
+        /// Contains virtual columns from original block required for applying patch parts.
+        Block columns_for_patches;
+
+        /// Contains columns with data versions for each column updated by patch parts.
+        Block patch_versions_block;
 
         RangesInfo started_ranges;
         ReadRangesInfo read_ranges;
@@ -302,6 +309,10 @@ public:
         size_t num_rows_to_skip_in_last_granule = 0;
         /// Without any filtration.
         size_t num_bytes_read = 0;
+        /// Min part offset if _part_offset column is filled.
+        std::optional<UInt64> min_part_offset;
+        /// Max part offset if _part_offset column is filled.
+        std::optional<UInt64> max_part_offset;
 
         /// This filter has the size of total_rows_per_granule. This means that it can be applied to newly read columns.
         /// The result of applying this filter is that only rows that pass all previous filtering steps will remain.
@@ -324,16 +335,23 @@ public:
         LoggerPtr log;
     };
 
-    ReadResult read(size_t max_rows, MarkRanges & ranges);
+    ReadResult startReadingChain(size_t max_rows, MarkRanges & ranges);
+    Columns continueReadingChain(ReadResult & result, size_t & num_rows);
 
     const Block & getSampleBlock() const { return result_sample_block; }
+    const Block & getReadSampleBlock() const { return read_sample_block; }
+
+    void executePrewhereActionsAndFilterColumns(ReadResult & result, const Block & previous_header, bool is_last_reader) const;
+
+    IMergeTreeReader * getReader() const { return merge_tree_reader; }
+    const PrewhereExprStep * getPrewhereInfo() const { return prewhere_info; }
+
+    static void filterColumns(Columns & columns, const FilterWithCachedCount & filter);
+    static void filterBlock(Block & block, const FilterWithCachedCount & filter);
+    static String addDummyColumnWithRowCount(Block & block, size_t num_rows);
 
 private:
-    ReadResult startReadingChain(size_t max_rows, MarkRanges & ranges);
-    Columns continueReadingChain(const ReadResult & result, size_t & num_rows);
-    void executePrewhereActionsAndFilterColumns(ReadResult & result) const;
-
-    void fillVirtualColumns(ReadResult & result, UInt64 leading_begin_part_offset, UInt64 leading_end_part_offset);
+    void fillVirtualColumns(Columns & columns, ReadResult & result, UInt64 leading_begin_part_offset, UInt64 leading_end_part_offset);
     ColumnPtr createPartOffsetColumn(ReadResult & result, UInt64 leading_begin_part_offset, UInt64 leading_end_part_offset);
 
     IMergeTreeReader * merge_tree_reader = nullptr;
@@ -346,9 +364,7 @@ private:
     Block read_sample_block;    /// Block with columns that are actually read from disk + non-const virtual columns that are filled at this step.
     Block result_sample_block;  /// Block with columns that are returned by this step.
 
-    bool last_reader_in_chain = false;
     bool main_reader = false; /// Whether it is the main reader or one of the readers for prewhere steps
-    bool is_initialized = false;
 
     LoggerPtr log = getLogger("MergeTreeRangeReader");
 };

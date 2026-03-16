@@ -227,7 +227,6 @@ SearchResultAndRangesInDataParts MergeTreeHybridSearchManager::FilterPartsWithHy
                 }
 
                 RangesInDataPart ranges(part_with_ranges.data_part,
-                                        part_with_ranges.alter_conversions,
                                         part_with_ranges.part_index_in_query,
                                         std::move(mark_ranges_for_part));
 

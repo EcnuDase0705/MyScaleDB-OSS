@@ -288,6 +288,16 @@ bool IStorage::isStaticStorage() const
     return false;
 }
 
+tl::expected<void, PreformattedMessage> IStorage::supportsLightweightUpdate() const
+{
+    return tl::unexpected(PreformattedMessage::create("Table with engine {} doesn't support lightweight updates", getName()));
+}
+
+QueryPipeline IStorage::updateLightweight(const MutationCommands &, ContextPtr)
+{
+    throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Lightweight updates are not supported by storage {}", getName());
+}
+
 IStorage::DataValidationTasksPtr IStorage::getCheckTaskList(const CheckTaskFilter &, ContextPtr)
 {
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Check query is not supported for {} storage", getName());

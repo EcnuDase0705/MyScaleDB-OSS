@@ -22,6 +22,14 @@
 #include "TempVIHolder.h"
 #include "SegmentStatus.h"
 
+namespace DB::ErrorCodes
+{
+    extern const int ILLEGAL_VECTOR_SCAN;
+    extern const int INVALID_VECTOR_INDEX;
+    extern const int VECTOR_INDEX_CACHE_LOAD_ERROR;
+    extern const int VECTOR_INDEX_INTERNAL_ERROR;
+}
+
 namespace AIDB
 {
 /// index properties key
@@ -37,7 +45,10 @@ BaseSegment::Metadata BaseSegment::generateVIMetadata(const IMergeTreeDataPart &
     meta.total_vec = data_part.rows_count;
     meta.dimension = getVectorDimension(vec_desc.vector_search_type, *metadata_snapshot, vec_desc.column);
     checkVectorDimension(vec_desc.vector_search_type, meta.dimension);
-    meta.build_params = convertPocoJsonToMap(vec_desc.parameters);
+
+    AIDB::VIParameter build_params;
+    build_params.insert(vec_desc.index_parameters.begin(), vec_desc.index_parameters.end());
+    meta.build_params = build_params;
     meta.build_params.erase("metric_type");
 
     /// dynamic index type, when total_vec is small, build flat index
@@ -57,8 +68,9 @@ BaseSegment::Metadata BaseSegment::generateVIMetadata(const IMergeTreeDataPart &
 
     /// init metric type, when not set, use default metric type in merge tree settings
     String index_metric_str;
-    if (vec_desc.parameters && vec_desc.parameters->has("metric_type"))
-        index_metric_str = vec_desc.parameters->getValue<String>("metric_type");
+    auto it = vec_desc.index_parameters.find("metric_type");
+    if (it != vec_desc.index_parameters.end())
+        index_metric_str = it->second;
     else
     {
         if (vec_desc.vector_search_type == Search::DataType::FloatVector)
@@ -67,6 +79,16 @@ BaseSegment::Metadata BaseSegment::generateVIMetadata(const IMergeTreeDataPart &
             index_metric_str = merge_tree_setting->binary_vector_search_metric_type;
     }
     meta.index_metric = Search::getMetricType(index_metric_str, vec_desc.vector_search_type);
+
+    /// init disk mode, when not set, use default disk mode in merge tree settings
+    if (meta.index_type == VIType::SCANN || meta.index_type == VIType::MSRQ)
+    {
+        if (!meta.build_params.contains("disk_mode"))
+            meta.build_params.setParam("disk_mode", merge_tree_setting->default_scann_disk_mode);
+
+        if (!meta.build_params.contains("fp16_storage"))
+            meta.build_params.setParam("fp16_storage", merge_tree_setting->enable_scann_use_fp16_storage);
+    }
 
     /// set version
     meta.index_version = "1.0.0";
@@ -297,9 +319,7 @@ BaseSegment::BaseSegment(
     {
         VECTOR_INDEX_EXCEPTION_ADAPT(
         {
-            auto lock_part = part.lock();
-            if (!lock_part)
-                throw VIException(ErrorCodes::LOGICAL_ERROR, "Data part is expired.");
+            auto lock_part = getDataPart();
             if (lock_part->isSmallPart())
             {
                 vi_status->setStatus(SegmentStatus::SMALL_PART);
@@ -560,7 +580,7 @@ SimpleSegment<data_type>::buildVI(bool slow_mode, VIBuildMemoryUsageHelper & bui
     SimpleSegment<data_type>::VIPtr index_ptr = std::get<SimpleSegment<data_type>::VIPtr>(tmp_vi_entry->index);
     SimpleSegment<data_type>::VIDataReaderPtr part_read_ptr = getVIDataReader(cancel_build_callback);
     if (!part_read_ptr || !index_ptr)
-        throw VIException(ErrorCodes::LOGICAL_ERROR, "Index ptr or part reader ptr is nullptr, it's a bug!");
+        throw VIException(ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "Index ptr or part reader ptr is nullptr, it's a bug!");
 
     index_ptr->setTrainDataChunkSize(train_block_size);
     index_ptr->setAddDataChunkSize(add_block_size);
@@ -775,7 +795,7 @@ SearchResultPtr SimpleSegment<data_type>::searchVI(
     first_stage_only = index_ptr->supportTwoStageSearch() && first_stage_only;
     const SimpleSegment<data_type>::DatasetPtr & query_dataset_ptr = std::get<SimpleSegment<data_type>::DatasetPtr>(queries);
     if (query_dataset_ptr->getDimension() != static_cast<int64_t>(index_ptr->dataDimension()))
-        throw VIException(ErrorCodes::LOGICAL_ERROR, "The dimension of searched index and input doesn't match.");
+        throw VIException(ErrorCodes::ILLEGAL_VECTOR_SCAN, "The dimension of searched index and input doesn't match.");
 
     // Merge filter and delete_bitmap
     VIBitmapPtr delete_bitmap = vi_entry->value().getDeleteBitmap();
@@ -876,6 +896,11 @@ SegmentInfoPtrList SimpleSegment<data_type>::getSegmentInfoList() const
 template <Search::DataType data_type>
 bool SimpleSegment<data_type>::supportTwoStageSearch() const
 {
+    if constexpr (data_type == Search::DataType::FloatVector)
+    {
+        if (vi_metadata.index_type == VIType::SCANN || vi_metadata.index_type == VIType::MSRQ)
+            return true;
+    }
     return false;
 }
 
@@ -933,7 +958,7 @@ DecoupleSegment<data_type>::DecoupleSegment(
 
         auto tokens = splitString(file, '-');
         if (tokens.size() != 5)
-            throw VIException(ErrorCodes::LOGICAL_ERROR, "Invalid vector index desc file name: {}", file);
+            throw VIException(ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "Invalid vector index desc file name: {}", file);
 
         const String part_name = tokens[2];
         const UInt8 part_id = parse<UInt8>(tokens[1]);
@@ -961,7 +986,7 @@ SegmentPtr DecoupleSegment<data_type>::mutation(const MergeTreeDataPartPtr new_d
         SegmentPtr new_seg = old_simple_segment->mutation(new_data_part);
         std::shared_ptr<SimpleSegment<data_type>> new_seg_ptr = std::dynamic_pointer_cast<SimpleSegment<data_type>>(new_seg);
         if (!new_seg_ptr)
-            throw VIException(ErrorCodes::LOGICAL_ERROR, "New segment is not simple segment.");
+            throw VIException(ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "New segment is not simple segment.");
         new_segments.emplace_back(new_seg_ptr);
     }
     std::shared_ptr<DecoupleSegment<data_type>> new_decouple_seg
@@ -977,7 +1002,7 @@ void DecoupleSegment<data_type>::inheritMetadata(const SegmentPtr & old_seg)
     SimpleSegment<data_type>::inheritMetadata(old_seg);
     auto old_decouple_seg = std::dynamic_pointer_cast<DecoupleSegment<data_type>>(old_seg);
     if (!old_decouple_seg)
-        throw VIException(ErrorCodes::LOGICAL_ERROR, "Old segment is not decouple segment.");
+        throw VIException(ErrorCodes::VECTOR_INDEX_INTERNAL_ERROR, "Old segment is not decouple segment.");
     this->merged_maps = old_decouple_seg->getOrInitMergeMaps(false);
 }
 
@@ -1011,8 +1036,14 @@ SearchResultPtr DecoupleSegment<data_type>::searchVI(
     {
         bool first_stage_only_local = first_stage_only;
         VIBitmapPtr real_filter = nullptr;
-        if (real_filters.contains(segment->getOwnerPartId()))
-            real_filter = real_filters.at(segment->getOwnerPartId());
+
+        if (filter)
+        {
+            if (real_filters.contains(segment->getOwnerPartId()))
+                real_filter = real_filters.at(segment->getOwnerPartId());
+            else
+                continue; /// Skip the part
+        }
 
         /// call searchVI for each segment
         auto result = segment->searchVI(queries, k, real_filter, parameters, first_stage_only_local, inited_merged_maps);

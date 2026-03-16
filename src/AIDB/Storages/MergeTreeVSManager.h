@@ -23,6 +23,7 @@
 #include <AIDB/Storages/MergeTreeBaseSearchManager.h>
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeRangeReader.h>
+#include <Storages/MergeTree/MergeTreeReadPool.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageInMemoryMetadata.h>
 
@@ -41,8 +42,9 @@ class MergeTreeVSManager : public MergeTreeBaseSearchManager
 {
 public:
     MergeTreeVSManager(
-        StorageMetadataPtr metadata_, VectorScanInfoPtr vector_scan_info_, ContextPtr context_, std::vector<bool> vec_support_two_stage_searches_ = {})
+        StorageMetadataPtr metadata_, const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_, VectorScanInfoPtr vector_scan_info_, ContextPtr context_, std::vector<bool> vec_support_two_stage_searches_ = {})
         : MergeTreeBaseSearchManager{metadata_, context_}
+        , mutations_snapshot(mutations_snapshot_)
         , vector_scan_info(vector_scan_info_)
         , vec_support_two_stage_searches(vec_support_two_stage_searches_)
         , enable_brute_force_search(context_->getSettingsRef().enable_brute_force_vector_search)
@@ -54,8 +56,8 @@ public:
 
     /// From hybrid search or batch_distance
     MergeTreeVSManager(
-        StorageMetadataPtr metadata_, VectorScanInfoPtr vector_scan_info_, ContextPtr context_, bool support_two_stage_search_ = false)
-        : MergeTreeVSManager(metadata_, vector_scan_info_, context_, std::vector<bool>{support_two_stage_search_})
+        StorageMetadataPtr metadata_, const MergeTreeData::MutationsSnapshotPtr & mutations_snapshot_, VectorScanInfoPtr vector_scan_info_, ContextPtr context_, bool support_two_stage_search_ = false)
+        : MergeTreeVSManager(metadata_, mutations_snapshot_, vector_scan_info_, context_, std::vector<bool>{support_two_stage_search_})
     {}
 
     /// Multiple vector scan functions
@@ -135,6 +137,8 @@ public:
     ManyVectorScanResults getVectorScanResults() { return vector_scan_results; }
 
 private:
+
+    MergeTreeData::MutationsSnapshotPtr mutations_snapshot;
 
     VectorScanInfoPtr vector_scan_info;
     std::vector<bool> vec_support_two_stage_searches;  /// True if vector index in metadata support two stage search
