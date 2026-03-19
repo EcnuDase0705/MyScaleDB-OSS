@@ -5,7 +5,7 @@ core.workflow(
     name = "devToInternaleOSS",
     origin = git.origin(
         url = internal_url,
-        ref = "release/v2.3.0",
+        ref = "release/v2.4.0",
         submodules='NO',
     ),
 
